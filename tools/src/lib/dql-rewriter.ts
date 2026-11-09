@@ -1139,6 +1139,9 @@ export function rewriteDql(input: string, index: RecipeIndex): RewriteResult {
     }
   }
 
+  // Pass 2.9: an entity column filled with classic id literals → dropped.
+  rewritten = dropClassicIdEntityColumns(rewritten, transforms);
+
   // Pass 3: detect constructs we don't auto-rewrite — flag them.
   const flagPatterns: Array<{
     re: RegExp;
@@ -1198,6 +1201,85 @@ export function rewriteDql(input: string, index: RecipeIndex): RewriteResult {
   rewritten = dedupeByClauses(rewritten, transforms);
 
   return { original, rewritten, transforms, warnings };
+}
+
+// ─── Pass 2.9: entity column filled with classic ids → dropped ───────────────
+//
+// Alerts owners wrote on the new metrics (5 on nic55601: BTN log delivery and
+// valkey, EAI DocDB) attach events by assigning classic ids to the entity column:
+//
+//   | fieldsAdd dt.entity.custom_device = if(LogGroupName == "/ecs/…-qa-taskDef",
+//       "CUSTOM_DEVICE-126D88C790455D17", else: "CUSTOM_DEVICE-B446D1E887C3A57D")
+//
+// Classic ids name nothing on the new side, so after the dim swap the column
+// holds ids no Smartscape node has. The series' own dt.smartscape_source.id is
+// the entity, which the alert binding adds; the reviewer of BTN Log delivery
+// (alert batch-11) deleted the line. Dropped only when every value the
+// expression can take is a classic id literal and nothing later reads the column.
+function dropClassicIdEntityColumns(input: string, transforms: Transform[]): string {
+  const mask = codeMask(input);
+  let out = input;
+  for (const m of [...input.matchAll(/\|\s*fieldsAdd\s+(dt\.smartscape\.[a-z0-9_]+)\s*=\s*/g)].reverse()) {
+    if (!mask[m.index!]) continue;
+    const rhsStart = m.index! + m[0].length;
+    let depth = 0;
+    let end = rhsStart;
+    for (; end < input.length; end++) {
+      if (!mask[end]) continue;
+      const ch = input[end]!;
+      if ('([{'.includes(ch)) depth++;
+      else if (')]}'.includes(ch)) depth--;
+      else if (depth === 0 && (ch === '|' || ch === ',')) break;
+    }
+    if (input[end] === ',') continue; // several assignments in one fieldsAdd: leave it
+    if (!onlyClassicIds(input.slice(rhsStart, end).trim())) continue;
+    const dim = m[1]!;
+    const later = input.slice(end);
+    const laterMask = mask.slice(end);
+    const read = [...later.matchAll(new RegExp(`(?<![\\w.])${escapeRegExp(dim)}(?![\\w.])`, 'g'))].some((r) => laterMask[r.index!]);
+    if (read) continue;
+    let from = m.index!;
+    while (from > 0 && /\s/.test(input[from - 1]!)) from--;
+    const cut = input.slice(from, end).replace(/\s+$/, '');
+    out = out.slice(0, from) + out.slice(from + cut.length);
+    transforms.push({
+      kind: 'entity-dim',
+      before: cut.trim(),
+      after: '',
+      detail: `${dim} filled with classic entity ids dropped: classic ids name nothing on the new side; the series' own dt.smartscape_source.id is the entity`,
+    });
+  }
+  return out;
+}
+
+/** True when every value `expr` can take is a classic id literal: `"CUSTOM_DEVICE-…"` or an if()/else chain of them. */
+function onlyClassicIds(expr: string): boolean {
+  const e = expr.trim();
+  if (/^"[A-Z][A-Z0-9_]*-[0-9A-F]{16}"$/.test(e)) return true;
+  const head = /^if\s*\(/.exec(e);
+  if (!head) return false;
+  const mask = codeMask(e);
+  const args: string[] = [];
+  let depth = 0;
+  let from = head[0].length;
+  let i = from;
+  for (; i < e.length; i++) {
+    if (!mask[i]) continue;
+    const ch = e[i]!;
+    if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) {
+      if (depth === 0) break;
+      depth--;
+    } else if (depth === 0 && ch === ',') {
+      args.push(e.slice(from, i));
+      from = i + 1;
+    }
+  }
+  if (i !== e.length - 1) return false; // the if() must be the whole expression
+  args.push(e.slice(from, i));
+  if (args.length < 2 || args.length > 3) return false;
+  const values = [args[1]!, ...(args[2] ? [args[2].replace(/^\s*else\s*:/, '')] : [])];
+  return values.every(onlyClassicIds);
 }
 
 /**
@@ -2799,9 +2881,22 @@ function rewriteAwsFieldRenames(input: string, transforms: Transform[]): string 
  * Lambda dropdowns. nic55601: 36 of 36 EIF Lambda nodes have aws.arn, none has
  * arn. Every reference changes together, so later uses of the column still
  * line up; a query that assigns its own `arn` is left alone.
+ *
+ * Inside a `lookup [smartscapeNodes AWS_X …]` body too (the Prod region-failover
+ * dashboards take the region from `splitString(arn, ":")[3]` there), unless the
+ * lookup hands `arn` itself back to the outer query.
  */
 function renameOwnArnField(input: string, transforms: Transform[]): string {
-  if (!listsAwsNodesOnly(input)) return input;
+  if (listsAwsNodesOnly(input)) return renameArnRefs(input, transforms);
+  let out = input;
+  for (const { start, end } of awsNodeSubqueries(out).reverse()) {
+    const pipe = out.indexOf('|', end);
+    if (/(?<![\w.$`])arn(?![\w.`:])/.test(out.slice(end, pipe < 0 ? out.length : pipe))) continue;
+    out = out.slice(0, start) + renameArnRefs(out.slice(start, end), transforms) + out.slice(end);
+  }
+  return out;
+}
+function renameArnRefs(input: string, transforms: Transform[]): string {
   const mask = codeMask(input);
   const refs = [...input.matchAll(/(?<![\w.$`])arn(?![\w.`:])/g)].filter((m) => mask[m.index!]);
   if (!refs.length) return input;
@@ -3304,6 +3399,17 @@ function listsAwsNodesOnly(q: string): boolean {
     !/\b(?:lookup|join|joinNested|append)\s*\[/.test(code);
 }
 
+/**
+ * `| lookup [smartscapeNodes AWS_X | fields name, id, tags], …, fields: {name, tags}`
+ * brings the AWS node's tag RECORD in as `tags` (nic55601: tags[ApplicationCI]
+ * readable on 136 of 136 MSK clusters).
+ */
+function lookupBringsNodeTags(q: string): boolean {
+  return /\blookup\s*\[\s*smartscapeNodes\s+"?AWS_[A-Z0-9_]+"?[^\]]*\|\s*fields\b[^\]|]*\btags\b[^\]]*\][^|]*\bfields\s*:\s*\{[^}]*\btags\b/.test(q);
+}
+/** Stands for "the tags a lookup brought in": there is no node to read aws.region from. */
+const LOOKUP_NODE = '\0lookup';
+
 function rewriteClassicTagParseIdiom(input: string, transforms: Transform[]): string {
   // Like the expand idiom, this binds the tag field WITHOUT toString().
   const assignRe = /\b([A-Za-z_]\w*)\s*=\s*getNodeField\(\s*([^,()]+?)\s*,\s*"tags:aws"\s*\)/g;
@@ -3311,10 +3417,45 @@ function rewriteClassicTagParseIdiom(input: string, transforms: Transform[]): st
   for (let m = assignRe.exec(input); m; m = assignRe.exec(input)) bound.set(m[1]!, m[2]!.trim());
   // EIF - AWS Lambda and CMT AWS Lambda & Logs parse the Lambda node's own tags.
   if (!bound.has('tags') && listsAwsNodesOnly(input)) bound.set('tags', OWN_NODE);
-  if (bound.size === 0) return input;
+  // EVD Lambda Errors (alert batch-15) parses the tags a lookup brought in. The
+  // reviewer's fix returned the same 3 functions as classic; this form left env
+  // null and returned none.
+  if (!bound.has('tags') && lookupBringsNodeTags(input)) bound.set('tags', LOOKUP_NODE);
 
+  // Inside `lookup [smartscapeNodes AWS_X | …]` a bare `tags` is that node's own
+  // record (the Prod region-failover dashboards read applicationci there). Those
+  // bodies go first, so a region read there takes the node's own aws.region.
   let out = input;
-  for (const [v, dim] of bound) {
+  for (const { start, end } of awsNodeSubqueries(out).reverse()) {
+    out = out.slice(0, start) + rewriteTagReads(out.slice(start, end), 'tags', OWN_NODE, transforms) + out.slice(end);
+  }
+  for (const [v, dim] of bound) out = rewriteTagReads(out, v, dim, transforms);
+  return out;
+}
+
+/** Body spans of `lookup [smartscapeNodes AWS_X …]` subqueries (string literals skipped). */
+function awsNodeSubqueries(q: string): Array<{ start: number; end: number }> {
+  const mask = codeMask(q);
+  const out: Array<{ start: number; end: number }> = [];
+  for (const m of q.matchAll(/\blookup\s*\[(?=\s*smartscapeNodes\s+"?AWS_)/g)) {
+    if (!mask[m.index!]) continue;
+    const start = m.index! + m[0].length;
+    let depth = 1;
+    let i = start;
+    for (; i < q.length && depth > 0; i++) {
+      if (!mask[i]) continue;
+      if (q[i] === '[') depth++;
+      else if (q[i] === ']') depth--;
+    }
+    if (depth === 0) out.push({ start, end: i - 1 });
+  }
+  return out;
+}
+
+/** Passes 2.73c and 2.73e for one tag source: `v` holds the tag record of node `dim`. */
+function rewriteTagReads(input: string, v: string, dim: string, transforms: Transform[]): string {
+  let out = input;
+  {
     const V = escapeRegExp(v);
     const inner = `toString\\(\\s*(?:arraySort\\(\\s*${V}\\s*\\)|${V})\\s*\\)`;
     const parseRe = new RegExp(`\\|\\s*parse\\s+(?:(lower)\\(\\s*${inner}\\s*\\)|${inner})\\s*,\\s*"([^"]*)"`, 'g');
@@ -3323,6 +3464,7 @@ function rewriteClassicTagParseIdiom(input: string, transforms: Transform[]): st
     out = out.replace(
       new RegExp(`contains\\(\\s*toString\\(\\s*${V}\\s*\\)\\s*,\\s*"(?:\\[AWS\\])?([A-Za-z][\\w-]*):([^":]*)"\\s*\\)`, 'g'),
       (full, key: string, value: string) => {
+        if (CLASSIC_REGION_TAG.test(key) && dim === LOOKUP_NODE) return full;
         const repl = CLASSIC_REGION_TAG.test(key)
           ? `matchesValue(${regionRead(dim)}, ${JSON.stringify(value)})`
           : `contains(${v}[${tagKeyRef(key)}], ${JSON.stringify(value)})`;
@@ -3338,6 +3480,7 @@ function rewriteClassicTagParseIdiom(input: string, transforms: Transform[]): st
     out = out.replace(parseRe, (full, lowered: string | undefined, pattern: string) => {
       const items = tagParseItems(pattern);
       if (!items) return full;
+      if (dim === LOOKUP_NODE && items.some(({ key }) => CLASSIC_REGION_TAG.test(key))) return full;
       const reads = items.map(({ key, name }) => {
         const read = CLASSIC_REGION_TAG.test(key) ? regionRead(dim) : `${v}[${tagKeyRef(key)}]`;
         return `${name} = ${lowered ? `lower(${read})` : read}`;
@@ -3351,8 +3494,63 @@ function rewriteClassicTagParseIdiom(input: string, transforms: Transform[]): st
       });
       return repl;
     });
+    out = out.replace(firstTagValueRe(V), (full, p1?: string, s1?: string, p2?: string, s2?: string) => {
+      const [pattern, src] = p1 !== undefined ? [p1, s1!] : [p2!, s2!];
+      const key = tagKeyInPattern(pattern);
+      if (!key) return full;
+      const region = CLASSIC_REGION_TAG.test(key);
+      if (region && dim === LOOKUP_NODE) return full;
+      const read = region ? regionRead(dim) : `${v}[${tagKeyRef(key)}]`;
+      const repl = src.startsWith('lower') ? `lower(${read})` : read;
+      transforms.push({
+        kind: 'entity-dim',
+        before: full,
+        after: repl,
+        detail: `classic first-matching-tag value (${key}) → tag-record key read; tags:aws is a record, so ${v}[] never yields "Key:value" strings`,
+      });
+      return repl;
+    });
   }
   return out;
+}
+
+// ─── Pass 2.73e: the first matching tag's value via iCollectArray → key read ──
+//
+// The other classic way to pull one tag's value out of the ARRAY, copied into
+// 143 queries across both tenants' dashboards, notebooks and alerts:
+//
+//   | fieldsAdd tags = entityAttr(dt.entity.custom_device, "tags")
+//   | fieldsAdd applicationci = splitString(arrayRemoveNulls(iCollectArray(
+//       if(matchesValue(tags[], "*[AWS]ApplicationCI*"), lower(tags[]))))[0], ":")[1]
+//
+// On the record `tags[]` yields no "Key:value" strings, so the field is null on
+// every row. It becomes `lower(tags[ApplicationCI])`; `"*location*"` becomes the
+// node's aws.region. Kong Gateway : ECS Memory Utilization (alert batch-18):
+// the reviewer's key reads populated 270 of 270 series, the classic form 0.
+//
+// Only when the literal names a KEY, by the rule of Pass 2.73d. As in 2.73c,
+// classic splitString()[1] stopped at a second colon; the key read gives the
+// whole value.
+function firstTagValueRe(V: string): RegExp {
+  const cond =
+    String.raw`if\(\s*(?:matchesValue|matchesPhrase)\(\s*${V}\[\]\s*,\s*"([^"]*)"\s*\)\s*,\s*` +
+    String.raw`(lower\(\s*${V}\[\]\s*\)|${V}\[\])\s*(?:,\s*else\s*:\s*null\s*)?\)`;
+  // `iCollectArray(if(…))`, or with the condition in its own parentheses
+  // (groups 1-2 or 3-4).
+  return new RegExp(
+    String.raw`splitString\(\s*arrayRemoveNulls\(\s*iCollectArray\(\s*(?:${cond}|\(\s*${cond}\s*\))\s*\)\s*\)\s*\[\s*0\s*\]\s*,\s*":"\s*\)\s*\[\s*1\s*\]`,
+    'g'
+  );
+}
+/**
+ * The tag key a classic wildcard literal names (`*[AWS]Env*`, `*applicationci*`,
+ * `ApplicationCI:`, `*[AWS]kuma.io/mesh*`), or null.
+ */
+function tagKeyInPattern(pattern: string): string | null {
+  const km = /^(\[AWS\])?([A-Za-z][\w./-]*)(:?)$/i.exec(pattern.replace(/^\*+|\*+$/g, ''));
+  if (!km) return null;
+  const key = km[2]!;
+  return km[1] || km[3] || CANONICAL_TAG_KEYS[key.toLowerCase()] || CLASSIC_REGION_TAG.test(key) ? key : null;
 }
 
 // ─── Pass 2.73d: aliased `expand x = tags` + contains(x, "Key") → key read ────
@@ -3443,11 +3641,9 @@ function rewriteAwsTagFilters(input: string, transforms: Transform[]): string {
   const tagVars = new Set<string>();
   const assignRe = /\b([A-Za-z_]\w*)\s*=\s*getNodeField\([^()]*,\s*"tags:aws"\)/g;
   for (let m = assignRe.exec(input); m; m = assignRe.exec(input)) tagVars.add(m[1]!);
-  // `| lookup [smartscapeNodes AWS_X | fields name, id, tags], …, fields: {name, tags}`
-  // also brings the AWS node's tag RECORD in as `tags` (nic55601: tags[ApplicationCI]
-  // readable on 136 of 136 MSK clusters). 35 of 999 lower alerts filter it with the
-  // classic "[AWS]Key:value" match afterwards (EPI QA, alert batches 05 and 07).
-  if (/\blookup\s*\[\s*smartscapeNodes\s+"?AWS_[A-Z0-9_]+"?[^\]]*\|\s*fields\b[^\]|]*\btags\b[^\]]*\][^|]*\bfields\s*:\s*\{[^}]*\btags\b/.test(input)) tagVars.add('tags');
+  // A lookup's node tags too: 35 of 999 lower alerts filter them with the classic
+  // "[AWS]Key:value" match afterwards (EPI QA, alert batches 05 and 07).
+  if (lookupBringsNodeTags(input)) tagVars.add('tags');
 
   const gnf = 'getNodeField\\([^()]*,\\s*"tags:aws"\\)';
   const varAlt = [...tagVars].map(escapeRegExp).join('|');

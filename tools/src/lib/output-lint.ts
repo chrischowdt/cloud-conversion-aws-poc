@@ -132,9 +132,19 @@ export const LINT_RULES: LintRule[] = [
       // EA Infra Dashboard's ApplicationCI variable (`expand appci = tags`, then
       // splitString) was published this way and offered 0 values where the
       // classic one offered 445 (nic55601, 2026-10-27).
+      // `parse toString(tags), "LD 'env:' …"`: the JSON has `"env":"dev"`, never
+      // `env:dev`, so the field stays null (EVD Lambda Errors, alert batch-15:
+      // classic 3 series, this form 0).
+      const parsesKeys = (v: string) =>
+        new RegExp(`\\|\\s*parse\\s+(?:(?:lower|upper)\\(\\s*)?toString\\(\\s*${v}\\s*\\)\\s*\\)?\\s*,\\s*"[^"]*:'`).test(q);
+      // `iCollectArray(if(matchesValue(tags[], "*[AWS]Env*"), …))`: iterating the
+      // record yields no "Key:value" strings (Kong Gateway, alert batch-18: the
+      // reviewer's key reads populated 270 of 270 series, this form none).
+      const iterates = (v: string) => new RegExp(`\\biCollectArray\\([^|]*\\b${v}\\[\\]`).test(q);
       if (/\bsmartscapeNodes\s+"?AWS_/.test(q)) {
         if (/\|\s*expand\s+(?:\w+\s*=\s*)?tags\b(?!\s*\[)/.test(q)) return true;
         if (/\barraySort\(\s*tags\s*\)/.test(q)) return true;
+        if (parsesKeys('tags') || iterates('tags')) return true;
       }
       const vars = new Set<string>();
       for (const m of q.matchAll(/\b(\w+)\s*=\s*getNodeField\([^,]+,\s*"tags:aws"\s*\)/g)) vars.add(m[1]!);
@@ -142,6 +152,7 @@ export const LINT_RULES: LintRule[] = [
       for (const v of vars) {
         if (new RegExp(`\\|\\s*expand\\s+${v}\\b`).test(q)) return true;
         if (new RegExp(`\\barraySort\\(\\s*${v}\\s*\\)`).test(q)) return true;
+        if (parsesKeys(v) || iterates(v)) return true;
       }
       return false;
     },

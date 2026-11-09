@@ -53,6 +53,27 @@ describe('output-lint — shapes proven to return nothing', () => {
     assert.ok(!ids('smartscapeNodes AWS_ELASTICLOADBALANCINGV2_LOADBALANCER | fields applicationci = tags[ApplicationCI] | dedup applicationci').includes('tags-record-treated-as-array'));
   });
 
+  it('blocks parsing "Key:" out of the serialized tag record', () => {
+    // EVD Lambda Errors (alert batch-15): classic 3 series, this form 0.
+    const lookup =
+      'timeseries e = sum(`cloud.aws.lambda.Errors.By.FunctionName`), by: { dt.smartscape.aws_lambda_function }\n' +
+      '| lookup [smartscapeNodes AWS_LAMBDA_FUNCTION | fields name, id, tags], sourceField:dt.smartscape.aws_lambda_function, lookupField:id, fields: {name,tags}\n' +
+      `| parse toString(tags), "LD 'env:' ALPHA:env"`;
+    assert.ok(ids(lookup).includes('tags-record-treated-as-array'));
+    const v = `timeseries e = sum(x), by:{dt.smartscape.aws_lambda_function}\n| fieldsAdd t = getNodeField(dt.smartscape.aws_lambda_function, "tags:aws")\n| parse lower(toString(t)), "LD 'env:' ALPHA:env"`;
+    assert.ok(ids(v).includes('tags-record-treated-as-array'));
+    assert.ok(!ids('smartscapeNodes AWS_LAMBDA_FUNCTION | parse toString(aws.arn), "LD \'function:\' DATA:fn"').includes('tags-record-treated-as-array'));
+  });
+
+  it('blocks iterating the tag record with iCollectArray', () => {
+    // Kong Gateway : ECS Memory Utilization (alert batch-18): applicationci, env and region null on every series.
+    const q =
+      'timeseries m = avg(x), by:{dt.smartscape.aws_ecs_cluster}\n| fieldsAdd tags = getNodeField(dt.smartscape.aws_ecs_cluster, "tags:aws")\n' +
+      '| fieldsAdd applicationci=splitString(arrayRemoveNulls(iCollectArray(if(matchesValue(tags[], "*[AWS]ApplicationCI*"), lower(tags[]))))[0], ":")[1]';
+    assert.ok(ids(q).includes('tags-record-treated-as-array'));
+    assert.ok(!ids('fetch dt.entity.host | fieldsAdd t = arrayFirst(iCollectArray(if(matchesValue(tags[], "*env*"), tags[])))').includes('tags-record-treated-as-array'));
+  });
+
   it('blocks the emr_ec2 namespace the connection never emits', () => {
     assert.ok(ids('timeseries v=avg(`cloud.aws.emr_ec2.HDFSUtilization.By.JobFlowId`)').includes('emr-ec2-namespace'));
   });

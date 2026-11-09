@@ -2196,6 +2196,83 @@ describe('classic tag `parse` idiom (Pass 2.73c)', () => {
     assert.match(r.rewritten, /env = tags\[env\], Region = tags\[Region\], stack = tags\[`aws:cloudformation:stack-name`\]/);
   });
 
+  it('reads the keys from tags a lookup brought in', () => {
+    // EVD Lambda Errors is High for heartbeat-monitor (alert batch-15): classic 3
+    // functions, the reviewer's fix the same 3, the parse on the record 0.
+    const classic =
+      'timeseries errors_sum = avg(cloud.aws.lambda.errors_sum), by: { dt.entity.custom_device }\n' +
+      '| lookup [fetch `dt.entity.cloud:aws:lambda` | fields entity.name, id, tags | filter entity.name == "evd-heartbeat-monitor"], sourceField:dt.entity.custom_device, lookupField:id, fields: {entity.name,tags}\n' +
+      '| filter matchesValue(tags,"[AWS]ApplicationCI:evd")\n' +
+      `| parse toString(tags), "LD 'env:' ALPHA:env"\n` +
+      '| filter env == "stg" OR env == "dev" OR env == "qa"\n' +
+      '| fieldsRemove tags';
+    const r = rewriteDql(classic, buildIndex([]));
+    assert.match(r.rewritten, /\| fieldsAdd env = tags\[env\]\n\| filter env == "stg"/);
+    assert.doesNotMatch(r.rewritten, /parse toString\(tags\)/);
+    assert.deepEqual(lintQuery(r.rewritten).filter((f) => /tag/.test(f.ruleId)), []);
+  });
+
+  it('leaves a region item from a lookup alone: there is no node to read aws.region from', () => {
+    const q2 =
+      'timeseries e = sum(`cloud.aws.lambda.Errors.By.FunctionName`), by: { dt.smartscape.aws_lambda_function }\n' +
+      '| lookup [smartscapeNodes AWS_LAMBDA_FUNCTION | fields name, id, tags], sourceField:dt.smartscape.aws_lambda_function, lookupField:id, fields: {name,tags}\n' +
+      `| parse toString(tags), "LD 'env:' ALPHA:env LD 'location:' ALNUM:loc"`;
+    assert.match(rewriteDql(q2, buildIndex([])).rewritten, /parse toString\(tags\), "LD 'env:' ALPHA:env LD 'location:' ALNUM:loc"/);
+  });
+
+  it('reads the key for the first-matching-tag iCollectArray idiom (Pass 2.73e)', () => {
+    // Kong Gateway : ECS Memory Utilization is High (alert batch-18): the
+    // reviewer's key reads populated 270 of 270 series; this form left all null.
+    const kong =
+      'timeseries avg(cloud.aws.ecs.memory_utilization_by_service_name), by: { dt.source_entity, ServiceName, dt.entity.custom_device }\n' +
+      '| fieldsAdd tags = entityAttr(dt.entity.custom_device, "tags")\n' +
+      '| fieldsAdd applicationci=splitString(arrayRemoveNulls(iCollectArray(if(matchesValue(tags[], "*[AWS]ApplicationCI*"), lower(tags[]))))[0], ":")[1]\n' +
+      '| fieldsAdd env=splitString(arrayRemoveNulls(iCollectArray(if(matchesValue(tags[], "*[AWS]Env*"), lower(tags[]))))[0], ":")[1]\n' +
+      '| fieldsAdd region=splitString(arrayRemoveNulls(iCollectArray(if(matchesValue(tags[], "*location*"), lower(tags[]))))[0], ":")[1]';
+    const r = rewriteDql(kong, buildIndex([]));
+    assert.match(r.rewritten, /\| fieldsAdd applicationci=lower\(tags\[ApplicationCI\]\)\n/);
+    assert.match(r.rewritten, /\| fieldsAdd env=lower\(tags\[env\]\)\n/);
+    assert.match(r.rewritten, /\| fieldsAdd region=lower\(getNodeField\(dt\.smartscape\.aws_ecs_cluster, "aws\.region"\)\)$/);
+    assert.doesNotMatch(r.rewritten, /iCollectArray/);
+    assert.deepEqual(lintQuery(r.rewritten).filter((f) => /tag/.test(f.ruleId)), []);
+  });
+
+  it('takes the wrapped-condition and un-lowered forms, and leaves a literal that names no key', () => {
+    const head =
+      'timeseries m = avg(cloud.aws.ecs.memory_utilization_by_service_name), by: { dt.entity.custom_device }\n' +
+      '| fieldsAdd tags = entityAttr(dt.entity.custom_device, "tags")\n';
+    const wrapped = rewriteDql(head + '| fieldsAdd a = splitString(arrayRemoveNulls(iCollectArray((if(matchesPhrase(tags[], "*applicationci*"), tags[], else: null))))[0], ":")[1]', buildIndex([]));
+    assert.match(wrapped.rewritten, /\| fieldsAdd a = tags\[ApplicationCI\]$/);
+    const text = head + '| fieldsAdd a = splitString(arrayRemoveNulls(iCollectArray(if(matchesValue(tags[], "*ebi*"), lower(tags[]))))[0], ":")[1]';
+    assert.match(rewriteDql(text, buildIndex([])).rewritten, /iCollectArray\(if\(matchesValue\(tags\[\], "\*ebi\*"\)/);
+    const dotted = head + '| fieldsAdd mesh = splitString(arrayRemoveNulls(iCollectArray(if(matchesValue(tags[], "*[AWS]kuma.io/mesh*"), lower(tags[]))))[0], ":")[1]';
+    assert.match(rewriteDql(dotted, buildIndex([])).rewritten, /\| fieldsAdd mesh = lower\(tags\[`kuma\.io\/mesh`\]\)$/);
+  });
+
+  it('reads a lookup subquery\'s own node tags, region included', () => {
+    // Prod Region Failover Events (tile 35): applicationci read inside the lookup.
+    const q =
+      'timeseries Total = sum(dt.cloud.aws.nlb.flow.active), by:{dt.entity.aws_network_load_balancer}\n' +
+      '| lookup [\n  fetch dt.entity.aws_network_load_balancer\n' +
+      '  | fieldsAdd applicationci=splitString(arrayRemoveNulls(iCollectArray(if(matchesValue(tags[], "*[AWS]ApplicationCI*"), lower(tags[]))))[0], ":")[1]\n' +
+      '  | fieldsAdd loc=splitString(arrayRemoveNulls(iCollectArray(if(matchesValue(tags[], "*location*"), lower(tags[]))))[0], ":")[1]\n' +
+      '], sourceField:dt.entity.aws_network_load_balancer, lookupField:id, fields:{applicationci, loc}\n' +
+      '| filter isNotNull(applicationci)';
+    const r = rewriteDql(q, buildIndex([]));
+    assert.match(r.rewritten, /\| fieldsAdd applicationci=lower\(tags\[ApplicationCI\]\)\n/);
+    assert.match(r.rewritten, /\| fieldsAdd loc=lower\(aws\.region\)\n/);
+    assert.doesNotMatch(r.rewritten, /iCollectArray/);
+  });
+
+  it('reads a lookup subquery\'s own ARN as aws.arn, unless the lookup returns arn itself', () => {
+    const q =
+      'timeseries Total = sum(dt.cloud.aws.nlb.flow.active), by:{dt.entity.aws_network_load_balancer}\n' +
+      '| lookup [fetch dt.entity.aws_network_load_balancer | fieldsAdd region = splitString(arn, ":")[3]], sourceField:dt.entity.aws_network_load_balancer, lookupField:id, fields:{region}';
+    assert.match(rewriteDql(q, buildIndex([])).rewritten, /\| fieldsAdd region = splitString\(aws\.arn, ":"\)\[3\]\]/);
+    const back = q.replace('fields:{region}', 'fields:{region, arn}');
+    assert.match(rewriteDql(back, buildIndex([])).rewritten, /splitString\(arn, ":"\)\[3\]\]/);
+  });
+
   it('reads the key for contains(toString(tags), "Key:value") written inline', () => {
     // ARL : Volare : Monitoring Services per Env (8 tiles in each tenant).
     const inline =
@@ -2627,5 +2704,31 @@ describe('an AWS node’s own tags and customProperties (2026-10-28)', () => {
 
     const other = rewriteDql(q.replace(`"LD 'REGION_NAME' LD DQS:region"`, `"LD 'Version' LD DQS:region"`), buildIndex([]));
     assert.match(other.rewritten, /parse toString\(customProperties\)/);
+  });
+});
+
+describe('Pass 2.9 — an entity column filled with classic ids is dropped', () => {
+  // BTN- Log delivery stopped (alert batch-11): the reviewer deleted this line.
+  const q =
+    'timeseries v = sum(cloud.aws.logs.IncomingLogEvents.By.LogGroupName, default: 0), by: { LogGroupName }, interval: 1m' +
+    '\n| fieldsAdd dt.entity.custom_device = if(LogGroupName == "/ecs/a-qa-taskDef", "CUSTOM_DEVICE-126D88C790455D17", else: "CUSTOM_DEVICE-B446D1E887C3A57D")';
+
+  it('drops it, keeping the rest of the query', () => {
+    const r = rewriteDql(q, buildIndex([]));
+    assert.doesNotMatch(r.rewritten, /CUSTOM_DEVICE-/);
+    assert.match(r.rewritten, /^timeseries v = sum\(cloud\.aws\.logs\.IncomingLogEvents\.By\.LogGroupName, default: 0\), by: \{ LogGroupName \}, interval: 1m$/);
+    assert.ok(!r.warnings.some((w) => w.kind === 'classic-id-literal'));
+  });
+
+  it('takes a nested else-if chain', () => {
+    const nested = q.replace('else: "CUSTOM_DEVICE-B446D1E887C3A57D")', 'else: if(LogGroupName == "b", "CUSTOM_DEVICE-B446D1E887C3A57D", else: "CUSTOM_DEVICE-0000000000000003"))');
+    assert.doesNotMatch(rewriteDql(nested, buildIndex([])).rewritten, /CUSTOM_DEVICE-/);
+  });
+
+  it('leaves it when a value is not a classic id, or the column is read later', () => {
+    const mixed = q.replace('else: "CUSTOM_DEVICE-B446D1E887C3A57D"', 'else: LogGroupName');
+    assert.match(rewriteDql(mixed, buildIndex([])).rewritten, /CUSTOM_DEVICE-126D88C790455D17/);
+    const used = q + '\n| summarize v = sum(arraySum(v)), by:{dt.entity.custom_device}';
+    assert.match(rewriteDql(used, buildIndex([])).rewritten, /CUSTOM_DEVICE-126D88C790455D17/);
   });
 });

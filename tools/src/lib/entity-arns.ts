@@ -58,6 +58,17 @@ export function classicTypeOfId(id: string): string {
   return id.slice(0, id.lastIndexOf('-')).toLowerCase();
 }
 
+/**
+ * The ARN as the new nodes and metric series spell it. Classic RDS-family DB
+ * instance entities carry `…:db/<name>`; the new `aws.arn` is AWS's own
+ * `…:db:<name>`, so a pin built from the classic form never matches. Measured
+ * 2026-11-09: all 7 classic `db/` ARNs (nic55601 2, sfz80352 5) match a node
+ * only in the colon form; every other classic ARN shape matched as it is.
+ */
+export function canonicalArn(arn: string): string {
+  return arn.replace(/^(arn:aws[a-z-]*:rds:[a-z0-9-]*:\d*:db)\//, '$1:');
+}
+
 /** Load `entity-arns.json` (from `discover-entity-arns`) into a lookup. */
 export async function loadEntityArns(path: string): Promise<EntityArnIndex> {
   const j = JSON.parse(await readFile(path, 'utf8')) as {
@@ -66,7 +77,7 @@ export async function loadEntityArns(path: string): Promise<EntityArnIndex> {
   const out: EntityArnIndex = new Map();
   for (const [id, e] of Object.entries(j.entities ?? {})) {
     out.set(id, {
-      arn: typeof e.arn === 'string' && e.arn ? e.arn : null,
+      arn: typeof e.arn === 'string' && e.arn ? canonicalArn(e.arn) : null,
       name: e.name ?? null,
       type: e.type ?? classicTypeOfId(id),
       missing: e.missing,
