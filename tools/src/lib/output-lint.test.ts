@@ -65,6 +65,12 @@ describe('output-lint — shapes proven to return nothing', () => {
     assert.ok(!ids('smartscapeNodes AWS_LAMBDA_FUNCTION | parse toString(aws.arn), "LD \'function:\' DATA:fn"').includes('tags-record-treated-as-array'));
   });
 
+  it('blocks a "Key:value" match on the tag record read inline', () => {
+    const q = 'timeseries s = sum(x), by:{dt.smartscape.aws_apigateway_restapi}, filter: { matchesValue(getNodeField(dt.smartscape.aws_apigateway_restapi, "tags:aws"), "*[AWS]ApplicationCI:elt*") }';
+    assert.ok(ids(q).includes('tag-record-in-string-comparison'));
+    assert.ok(!ids('timeseries s = sum(x), by:{dt.smartscape.aws_apigateway_restapi}, filter: { matchesValue(getNodeField(dt.smartscape.aws_apigateway_restapi, "tags:aws")[ApplicationCI], "elt*") }').includes('tag-record-in-string-comparison'));
+  });
+
   it('blocks iterating the tag record with iCollectArray', () => {
     // Kong Gateway : ECS Memory Utilization (alert batch-18): applicationci, env and region null on every series.
     const q =

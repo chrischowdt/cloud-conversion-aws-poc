@@ -2415,6 +2415,16 @@ describe('alert batch-03 reviewer findings (2026-10-08)', () => {
     assert.match(r.rewritten, /sum\(`cloud\.aws\.apigateway\.5XXError\.By\.ApiName`\)/);
   });
 
+  it('converts a key written with a space before the parenthesis', () => {
+    // BTN - ELB 5XX errors (alert batch-29 prepare): went to review classic, marked clean.
+    const r = rewriteDql(
+      'timeseries e5=sum (cloud.aws.applicationelb.http_code_elb_5xx_count_sum), by:{dt.entity.custom_device}, interval: 1m',
+      buildIndex([{ classicMetricId: 'cloud.aws.applicationelb.http_code_elb_5xx_count_sum', newDtMetricKey: 'cloud.aws.applicationelb.HTTPCode_ELB_5XX_Count.By.LoadBalancer', service: 'applicationelb' } as any])
+    );
+    assert.match(r.rewritten, /e5=sum\(`cloud\.aws\.applicationelb\.HTTPCode_ELB_5XX_Count\.By\.LoadBalancer`\)/);
+    assert.ok(rewriteDql('timeseries e5=sum (cloud.aws.applicationelb.nope_sum)', buildIndex([])).warnings.length > 0, 'an unmapped key is reported, not passed through');
+  });
+
   it('converts lowercase entityattr with a type: argument', () => {
     const r = rewriteDql(
       'timeseries e = sum(cloud.aws.lambda.errors_sum), by:{dt.entity.custom_device}\n| fieldsAdd arn_name = entityattr(dt.entity.custom_device, "arn", type:"dt.entity.cloud:aws:lambda")',
@@ -2430,6 +2440,26 @@ describe('alert batch-03 reviewer findings (2026-10-08)', () => {
       buildIndex([])
     );
     assert.match(r.rewritten, /matchesValue\(getNodeField\(dt\.smartscape\.aws_lambda_function, "tags:aws"\)\[Team\], "edk"\)/);
+  });
+
+  it('translates the wildcard "*[AWS]Key:value*" form too', () => {
+    // CBS - APIGateway 5xx Error is High (alert batch-36 prepare): cbs-tagged series exist, the record match found none.
+    const r = rewriteDql(
+      'timeseries { sum(cloud.aws.apigateway.5xxerror_sum)},\nby: { dt.entity.custom_device },\nfilter: { matchesValue(entityAttr(dt.entity.custom_device, "tags"), "*[AWS]ApplicationCI:cbs*") }',
+      buildIndex([{ classicMetricId: 'cloud.aws.apigateway.5xxerror_sum', newDtMetricKey: 'cloud.aws.apigateway.5XXError.By.ApiName', service: 'apigateway' } as any])
+    );
+    assert.doesNotMatch(r.rewritten, /\*\[AWS\]/);
+    assert.match(r.rewritten, /matchesValue\((?:`aws\.tags\.applicationci`|getNodeField\(dt\.smartscape\.aws_apigateway_restapi, "tags:aws"\)\[ApplicationCI\]), "cbs\*"\)/);
+    assert.deepEqual(lintQuery(r.rewritten).filter((f) => f.severity === 'blocking').map((f) => f.ruleId), []);
+  });
+
+  it('translates "*Key:value*" without [AWS] only for a measured key', () => {
+    // ETD - ECS and Redis Insights (25 tiles).
+    const q = (lit: string) =>
+      `timeseries c = avg(cloud.aws.ecs.cpu_utilization_by_service_name), by:{dt.entity.custom_device}\n| filter matchesValue(entityAttr(dt.entity.custom_device, "tags"), "${lit}")`;
+    assert.match(rewriteDql(q('*env:stg*'), buildIndex([])).rewritten, /\[env\], "stg\*"\)/);
+    assert.match(rewriteDql(q('*team:etd*'), buildIndex([])).rewritten, /"tags:aws"\), "\*team:etd\*"\)/);
+    assert.match(rewriteDql(q(String.raw`*\[AWS\]ApplicationCI\:cbs*`), buildIndex([])).rewritten, /\[ApplicationCI\], "cbs\*"\)/);
   });
 });
 

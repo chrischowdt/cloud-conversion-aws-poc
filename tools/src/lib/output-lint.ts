@@ -97,21 +97,21 @@ export const LINT_RULES: LintRule[] = [
       '6,584 of the 6,584 SNS topics carrying any casing of the tag use ApplicationCI. If you do want ' +
       'it case-free, the enriched metric dimension aws.tags.applicationci is already lowercased.',
     test: (q) => {
+      // A classic "Key:value" literal tested against the record, bare or wrapped.
+      // The value must be colon-free so ARN substring matches stay out of scope.
+      const keyValueMatch = (src: string) =>
+        new RegExp(
+          `\\b(?:contains|matchesPhrase|matchesValue|startsWith|endsWith)\\(\\s*(?:(?:lower|upper|toString)\\(\\s*)?${src}\\s*\\)?\\s*,\\s*"\\*?(?:\\[AWS\\])?[^":]+:[^":]*"`
+        ).test(q);
+      // The record read inline: `matchesValue(getNodeField(x, "tags:aws"), "*[AWS]ApplicationCI:elt*")`
+      // (CBS and ELT API Gateway alerts: tagged series exist, this form finds none).
+      if (keyValueMatch(String.raw`getNodeField\([^()]*,\s*"tags:aws"\s*\)`)) return true;
       const vars = new Set<string>();
       for (const m of q.matchAll(/\b(\w+)\s*=\s*getNodeField\([^,]+,\s*"tags:aws"\s*\)/g)) vars.add(m[1]!);
-      if (vars.size === 0) return false;
       for (const v of vars) {
         // lower()/upper() applied to the record itself (not to a key read).
         if (new RegExp(`\\b(?:lower|upper)\\(\\s*${v}\\s*\\)`).test(q)) return true;
-        // A classic "Key:value" literal tested against the record, bare or wrapped.
-        // The value must be colon-free so ARN substring matches stay out of scope.
-        if (
-          new RegExp(
-            `\\b(?:contains|matchesPhrase|matchesValue|startsWith|endsWith)\\(\\s*(?:(?:lower|upper|toString)\\(\\s*)?${v}\\s*\\)?\\s*,\\s*"(?:\\[AWS\\])?[^":]+:[^":]*"`
-          ).test(q)
-        ) {
-          return true;
-        }
+        if (keyValueMatch(v)) return true;
       }
       return false;
     },

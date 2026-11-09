@@ -181,8 +181,12 @@ const SKILL_REFS = {
 // (found by a reviewer, 2026-10-08). Digit-led names are lowercase snake only,
 // and may not run into a word character, so the new-form `5XXError.By.ApiName`
 // is never mistaken for one.
+//
+// DQL also takes a space before the parenthesis: `sum (cloud.aws.applicationelb.
+// http_code_elb_5xx_count_sum)` (BTN - ELB 5XX errors, alert batch-29 prepare,
+// 2026-11-09) went to review classic and marked clean.
 const CLASSIC_KEY_PATTERN =
-  /(?<!`)\b(avg|sum|max|min|count|percentile|median)\(\s*`?((?:builtin:cloud\.aws|dt\.cloud\.aws|ext:cloud\.aws)\.[\w.:]+|cloud\.aws\.[a-z0-9_]+\.(?:[a-z][\w]*|[0-9][a-z0-9_]*(?!\w)))`?\s*([,)])/g;
+  /(?<!`)\b(avg|sum|max|min|count|percentile|median)\s*\(\s*`?((?:builtin:cloud\.aws|dt\.cloud\.aws|ext:cloud\.aws)\.[\w.:]+|cloud\.aws\.[a-z0-9_]+\.(?:[a-z][\w]*|[0-9][a-z0-9_]*(?!\w)))`?\s*([,)])/g;
 
 /**
  * True when a metric key matches the new-connection shape
@@ -3675,8 +3679,15 @@ function rewriteAwsTagFilters(input: string, transforms: Transform[]): string {
   // matchesValue(<tags>, "[AWS]Key:value") — the same match on that key's value,
   // keeping matchesValue's own semantics (case-insensitive, wildcards). Found in
   // alert batch-03 (EDK : Lambda High Errors), where a reviewer replaced it.
-  out = out.replace(new RegExp(`\\bmatchesValue\\(\\s*(${tags})\\s*,\\s*"(?:\\[AWS\\])?([A-Za-z][\\w-]*):([^":]+)"\\s*\\)`, 'g'),
-    (full, te: string, key: string, val: string) => {
+  // Also the wildcard forms `"*[AWS]ApplicationCI:elt*"` (CBS and ELT API Gateway
+  // alerts, batch-36 prepare: tagged series exist, the record match found none)
+  // and `"*env:stg*"` (ETD ECS and Redis Insights, 25 tiles). Without `[AWS]`
+  // to anchor it a leading `*` could extend the key, so only a measured key.
+  // The brackets and colon may be backslash-escaped (`"*\[AWS\]ApplicationCI\:cbs*"`,
+  // 4 CBS SQS tiles).
+  out = out.replace(new RegExp(`\\bmatchesValue\\(\\s*(${tags})\\s*,\\s*"(\\*?)(\\\\?\\[AWS\\\\?\\])?([A-Za-z][\\w-]*)\\\\?:([^":\\\\]+)"\\s*\\)`, 'g'),
+    (full, te: string, star: string, aws: string | undefined, key: string, val: string) => {
+      if (star && !aws && !CANONICAL_TAG_KEYS[key.toLowerCase()] && !CLASSIC_REGION_TAG.test(key)) return full;
       const dim = /getNodeField\(\s*([^,()]+?)\s*,/.exec(te)?.[1];
       // `location` is the region auto-tag; read the field — but only when we know the node.
       if (CLASSIC_REGION_TAG.test(key) && !dim) return full;
