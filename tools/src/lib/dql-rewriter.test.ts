@@ -2737,6 +2737,19 @@ describe('an AWS node’s own tags and customProperties (2026-10-28)', () => {
   });
 });
 
+describe('a by-clause naming one column bare and backtick-quoted keeps one', () => {
+  it('dedupes `dt.smartscape.X` against dt.smartscape.X', () => {
+    // CBS - MSK ConnectionCount Sum (Prod batch-08): "would be created twice in the same command".
+    const r = rewriteDql(
+      'timeseries avg(cloud.aws.kafka.connection_count_sum_by_broker_id),\n  by: {dt.smartscape.aws_msk_cluster, `dt.entity.custom_device`,aws.account.id,broker_id}\n| fieldsAdd entity.name = entityName(`dt.entity.custom_device`)',
+      buildIndex([])
+    );
+    const by = /by:\s*\{([^}]*)\}/.exec(r.rewritten)![1]!;
+    assert.equal((by.match(/dt\.smartscape\.aws_msk_cluster/g) ?? []).length, 1, by);
+    assert.match(by, /`Cluster Name`|aws\.account\.id/);
+  });
+});
+
 describe('Pass 2.9 — an entity column filled with classic ids is dropped', () => {
   // BTN- Log delivery stopped (alert batch-11): the reviewer deleted this line.
   const q =

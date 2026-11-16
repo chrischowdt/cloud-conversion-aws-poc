@@ -100,7 +100,9 @@ class Parser {
     let dottedSuffix = '';
     if (this.peek() === '.') {
       this.pos++;
-      dottedSuffix = this.readIdent();
+      // Classic matches operator names ignoring case: `entityName.startswith("nosql-cls-valkey")`
+      // selected 36 caches on sfz80352. Read case-sensitively it fell through to `equals`.
+      dottedSuffix = canonicalStringOp(this.readIdent());
     }
     // The bare legacy `entityName("x")` (no `.equals`/`.contains` suffix) is a
     // case-insensitive CONTAINS in classic, not an equality — tenant-measured,
@@ -226,8 +228,15 @@ class Parser {
   }
 }
 
+const STRING_OPS: StringOp[] = ['equals', 'contains', 'startsWith', 'in', 'exists', 'gte', 'gt', 'lte', 'lt'];
+
 function isStringOp(s: string): s is StringOp {
-  return ['equals', 'contains', 'startsWith', 'in', 'exists', 'gte', 'gt', 'lte', 'lt'].includes(s);
+  return (STRING_OPS as string[]).includes(s);
+}
+
+/** A string operator in its canonical spelling (`startswith` → `startsWith`); anything else unchanged. */
+function canonicalStringOp(s: string): string {
+  return STRING_OPS.find((op) => op.toLowerCase() === s.toLowerCase()) ?? s;
 }
 
 /** Parse a selector string. Public entry. */

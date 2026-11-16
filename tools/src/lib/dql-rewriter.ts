@@ -3715,7 +3715,7 @@ function dedupeFieldsClauses(input: string, transforms: Transform[]): string {
     for (const p of parts) {
       // Only dedupe simple column refs (no assignment / call), keep everything else.
       const isSimple = p.length > 0 && !/[=(]/.test(p);
-      const dupKey = p;
+      const dupKey = unquotedName(p);
       if (isSimple && seen.has(dupKey)) {
         dropped++;
         continue;
@@ -3826,6 +3826,16 @@ function rewriteSmartscapeIdFilter(input: string, transforms: Transform[]): stri
 // Same collapse can duplicate a grouping dim inside a `by:{…}` clause (timeseries
 // or summarize), which DQL rejects (FIELD_SPECIFIED_TWICE). Dedupe exact-duplicate
 // simple dims per by-clause. Skips assignment/expr items (`X = …`, calls).
+/**
+ * A column name as DQL resolves it: `` `dt.smartscape.aws_msk_cluster` `` and the bare
+ * form are the same column. Only a dotted identifier is unquoted; `` `Cluster Name` `` stays.
+ * The CBS MSK alerts (Prod batches 06 and 08) split by both forms, which DQL refuses:
+ * "would be created twice in the same command".
+ */
+function unquotedName(p: string): string {
+  return /^`[A-Za-z_][\w.]*`$/.test(p) ? p.slice(1, -1) : p;
+}
+
 function dedupeByClauses(input: string, transforms: Transform[]): string {
   return input.replace(/\bby\s*:\s*\{([^}]*)\}/g, (full, body: string) => {
     const parts = splitTopLevel(body).map((p) => p.trim()).filter((p) => p.length > 0);
@@ -3834,11 +3844,11 @@ function dedupeByClauses(input: string, transforms: Transform[]): string {
     let dropped = 0;
     for (const p of parts) {
       const isSimple = !/[=(]/.test(p);
-      if (isSimple && seen.has(p)) {
+      if (isSimple && seen.has(unquotedName(p))) {
         dropped++;
         continue;
       }
-      if (isSimple) seen.add(p);
+      if (isSimple) seen.add(unquotedName(p));
       kept.push(p);
     }
     if (dropped === 0) return full;

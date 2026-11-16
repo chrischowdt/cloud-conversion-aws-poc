@@ -327,6 +327,13 @@ describe('parseSelector — predicate names are case-insensitive', () => {
     const p = parseSelector('type(service),servicetype("WEB_REQUEST_SERVICE")');
     assert.ok(p.some((x) => x.kind === 'attribute'));
   });
+
+  it('reads operator names ignoring case: .startswith is startsWith, not equals', () => {
+    // CLS - High CPU: nosql-cls-valkey-appcache* (Prod batch-06): classic 36 caches, the equality 0.
+    assert.deepEqual(parseSelector('type(custom_device),entityName.startswith("nosql-cls-valkey")').find((p) => p.kind === 'entityName'),
+      { kind: 'entityName', op: 'startsWith', values: ['nosql-cls-valkey'] });
+    assert.equal((parseSelector('entityName.CONTAINS("x")')[0] as { op: string }).op, 'contains');
+  });
 });
 
 describe('translateSelectorClassic — non-AWS entities', () => {
