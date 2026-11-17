@@ -363,8 +363,10 @@ export async function runStageDetectors(args: StageDetectorsArgs): Promise<void>
       if (JSON.stringify((o.value?.analyzer as { input?: unknown } | undefined)?.input ?? []).includes('cloud.aws.')) unreadable++;
       continue;
     }
-    if (!/cloud\.aws\./.test(q)) continue;
-    if (idFilter && !idFilter.has(o.objectId)) continue;
+    // An id named with --ids is staged whatever its query reads: an alert on logs
+    // pinned to classic AWS entities (ESD Lambda errors, lower) carries no
+    // cloud.aws. metric but still needs converting by hand.
+    if (idFilter ? !idFilter.has(o.objectId) : !/cloud\.aws\./.test(q)) continue;
     if (alreadyStaged.has(o.objectId)) { skippedStaged++; continue; }
     const r = rewriteDetector(o.value, index);
     if (!r.query) continue;
