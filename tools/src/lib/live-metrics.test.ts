@@ -192,4 +192,22 @@ describe('matchLiveMetricByName', () => {
   it('returns undefined when nothing is flowing for that name', () => {
     assert.equal(matchLiveMetricByName(index, 'cloud.aws.mwaa.queued_tasks_sum'), undefined);
   });
+
+  it('matches a metric name with a dot, and the services classic spells differently', () => {
+    // es ClusterStatus.red: classic = new on 86 of 86 Lower domains; kinesis 150 of 151 streams.
+    const live: LiveMetricsIndex = {
+      byKey: new Map([
+        ['cloud.aws.es.ClusterStatus.red.By.ClientId.DomainName', 93],
+        ['cloud.aws.es.ClusterStatus.yellow.By.ClientId.DomainName', 93],
+        ['cloud.aws.kinesis.GetRecords.Success.By.StreamName', 158],
+        ['cloud.aws.rds.CPUUtilization.By.DBInstanceIdentifier', 2072],
+      ]),
+      byBase: new Map(),
+    };
+    assert.equal(matchLiveMetricByName(live, 'cloud.aws.es.cluster_statusred_maximum_by_client_id'), 'cloud.aws.es.ClusterStatus.red.By.ClientId.DomainName');
+    assert.equal(matchLiveMetricByName(live, 'cloud.aws.kinesis_data_streams.get_records_success_average'), 'cloud.aws.kinesis.GetRecords.Success.By.StreamName');
+    assert.equal(matchLiveMetricByName(live, 'cloud.aws.aurora.cpu_utilization_maximum_by_region'), 'cloud.aws.rds.CPUUtilization.By.DBInstanceIdentifier');
+    // An alias adds a namespace; it never lets an unrelated one in.
+    assert.equal(matchLiveMetricByName(live, 'cloud.aws.ec2.get_records_success'), undefined);
+  });
 });

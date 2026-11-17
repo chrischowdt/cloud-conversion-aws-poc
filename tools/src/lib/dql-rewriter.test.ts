@@ -1069,6 +1069,14 @@ describe('rewriteDql — DAC fallback for keys missing from recipe mapping', () 
     assert.ok(!r.transforms.some((t) => t.kind === 'aggregation-corrected'));
   });
 
+  it('keeps avg() when the classic key itself names the average', () => {
+    // kinesis GetRecords.Success: classic …_average = new avg() on 150 of 151 Lower streams.
+    const idx = sumMetricIdx('cloud.aws.kinesis_data_streams.get_records_success_average', 'cloud.aws.kinesis.GetRecords.Success.By.StreamName');
+    const r = rewriteDql('timeseries avg(cloud.aws.kinesis_data_streams.get_records_success_average)', idx);
+    assert.match(r.rewritten, /avg\(`cloud\.aws\.kinesis\.GetRecords\.Success\.By\.StreamName`\)/);
+    assert.ok(!r.transforms.some((t) => t.kind === 'aggregation-corrected'));
+  });
+
   it('warns (no flip) for a gauge-like Sum metric (ConcurrentExecutions)', () => {
     const idx = sumMetricIdx('dt.cloud.aws.lambda.conc_executions', 'cloud.aws.lambda.ConcurrentExecutions.By.FunctionName');
     const r = rewriteDql('timeseries avg(dt.cloud.aws.lambda.conc_executions)', idx);
@@ -2747,6 +2755,24 @@ describe('a by-clause naming one column bare and backtick-quoted keeps one', () 
     const by = /by:\s*\{([^}]*)\}/.exec(r.rewritten)![1]!;
     assert.equal((by.match(/dt\.smartscape\.aws_msk_cluster/g) ?? []).length, 1, by);
     assert.match(by, /`Cluster Name`|aws\.account\.id/);
+  });
+});
+
+describe('an entity type named only in a comment', () => {
+  // CTH - RDS Aurora AuroraReplicaLag (lower): the classic config block named a
+  // type with no mapping, which blocked the alert though the query never used it.
+  const q =
+    'timeseries val = avg(cloud.aws.ec.replication_lag_by_cache_node_id), interval:1m, by:{dt.entity.custom_device}' +
+    '/*CLASSIC ALERT CONFIG\n\nQueryDefinition:{"entityFilter":{"dimensionKey":"dt.entity.cloud:aws:elasticache:cachecluster"}}*/';
+
+  it('does not block the query', () => {
+    const r = rewriteDql(q, buildIndex([]));
+    assert.ok(!r.warnings.some((w) => w.kind === 'unmapped-entity-type'), JSON.stringify(r.warnings.map((w) => w.kind)));
+  });
+
+  it('still blocks the type used in live code', () => {
+    const live = 'timeseries l = avg(cloud.aws.apigateway.latency), by:{ `dt.entity.cloud:aws:api_gateway:api` }';
+    assert.ok(rewriteDql(live, buildIndex([])).warnings.some((w) => w.kind === 'unmapped-entity-type'));
   });
 });
 

@@ -172,25 +172,43 @@ function squashClassicMetricName(metric: string): string[] {
 }
 
 /**
+ * Classic service segments the polled metrics spell differently, each the
+ * namespace the DAC's own autodiscovered key uses. Measured 2026-11-17:
+ * kinesis_data_streams GetRecords.Success = kinesis.GetRecords.Success on 150 of
+ * 151 Lower and 88 of 88 Prod streams; aurora metrics are AWS/RDS metrics.
+ */
+const CLASSIC_SERVICE_ALIASES: Record<string, string[]> = {
+  kinesis_data_streams: ['kinesis'],
+  sage_maker_endpoints: ['sagemaker'],
+  aurora: ['rds'],
+};
+
+/**
  * Find a live polled metric whose NAME matches a classic snake_case key, within
  * the same service namespace. Returns the live key or undefined.
  *
  * Evidence-based by construction: every candidate comes from the tenant's own
  * inventory, so a match is a metric that is demonstrably producing data. It is
  * still a name match, not a semantic one — callers must surface it for review.
+ *
+ * Metric names may contain a dot (`ClusterStatus.red`, `GetRecords.Success`);
+ * classic folds it away (`cluster_statusred`). Measured 2026-11-17: es
+ * ClusterStatus.red/yellow equal to classic on 86 of 86 Lower and 53 of 53 Prod
+ * domains (red; yellow 79 of 86 and 53 of 53).
  */
 export function matchLiveMetricByName(index: LiveMetricsIndex, classicKey: string): string | undefined {
   const m = /^(?:builtin:|ext:|dt\.)?cloud\.aws\.([a-z0-9_]+)\.(.+)$/.exec(classicKey);
   if (!m) return undefined;
   const service = m[1]!.toLowerCase();
+  const services = new Set([service, ...(CLASSIC_SERVICE_ALIASES[service] ?? [])]);
   const wanted = new Set(squashClassicMetricName(m[2]!));
   if (wanted.size === 0) return undefined;
 
   let best: { key: string; series: number } | undefined;
   for (const [key, series] of index.byKey) {
-    const p = /^cloud\.aws\.([a-z0-9_]+)\.([A-Za-z0-9_]+?)(?:\.By\..*)?$/.exec(key);
-    if (!p || p[1]!.toLowerCase() !== service) continue;
-    if (!wanted.has(p[2]!.toLowerCase().replace(/_/g, ''))) continue;
+    const p = /^cloud\.aws\.([a-z0-9_]+)\.([A-Za-z0-9_.]+?)(?:\.By\..*)?$/.exec(key);
+    if (!p || !services.has(p[1]!.toLowerCase())) continue;
+    if (!wanted.has(p[2]!.toLowerCase().replace(/[_.]/g, ''))) continue;
     // Several dimensional variants can match; prefer the one carrying data.
     if (!best || series > best.series) best = { key, series };
   }

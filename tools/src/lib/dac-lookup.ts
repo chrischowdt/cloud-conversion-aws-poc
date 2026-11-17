@@ -113,6 +113,12 @@ const GAUGE_LIKE_SUM_METRICS = new Set<string>([
   'ContainerAllocated',
   'ContainerReserved',
   'ContainerPending',
+  // Not levels, but avg() is what reproduces classic: the unsuffixed classic
+  // kinesis_data_streams keys were averages. Measured 2026-11-17, classic vs new
+  // avg() within 10%: Read 144 of 151 Lower and 85 of 88 Prod streams, Write 109
+  // of 109 and 62 of 62; sum() missed every stream that throttled.
+  'ReadProvisionedThroughputExceeded',
+  'WriteProvisionedThroughputExceeded',
 ]);
 
 function isGaugeLikeSumMetric(name: string): boolean {

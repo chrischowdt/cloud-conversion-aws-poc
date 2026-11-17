@@ -34,7 +34,7 @@ import { classicEntityToSmartscape, lookupByDimRef, entityScope } from './entity
 import { lookupEolForClassicKey } from './eol-lookup.ts';
 import { isMetricCarrier, isKnownNonCarrier } from './metric-dim-carriers.ts';
 import { CANONICAL_TAG_KEYS, canonicalTagKey } from './tag-key-casing.ts';
-import { codeMask, timeseriesCommands, topLevelBy } from './dql-command.ts';
+import { codeMask, commentMask, timeseriesCommands, topLevelBy } from './dql-command.ts';
 import { metricBase } from './live-metrics.ts';
 import { rewriteEntityIdPins } from './entity-id-pins.ts';
 import { findEdgesBetween } from './smartscape-edges.ts';
@@ -185,6 +185,9 @@ const SKILL_REFS = {
 // DQL also takes a space before the parenthesis: `sum (cloud.aws.applicationelb.
 // http_code_elb_5xx_count_sum)` (BTN - ELB 5XX errors, alert batch-29 prepare,
 // 2026-11-09) went to review classic and marked clean.
+/** A classic key whose name states a statistic other than sum (`…_average`, `…_maximum_by_…`). */
+const CLASSIC_NON_SUM_STAT = /_(?:average|avg|maximum|max|minimum|min)$/;
+
 const CLASSIC_KEY_PATTERN =
   /(?<!`)\b(avg|sum|max|min|count|percentile|median)\s*\(\s*`?((?:builtin:cloud\.aws|dt\.cloud\.aws|ext:cloud\.aws)\.[\w.:]+|cloud\.aws\.[a-z0-9_]+\.(?:[a-z][\w]*|[0-9][a-z0-9_]*(?!\w)))`?\s*([,)])/g;
 
@@ -530,9 +533,12 @@ export function rewriteDql(input: string, index: RecipeIndex): RewriteResult {
         // the DAC also labels `Sum` (concurrency, provisioned capacity, host
         // counts, status checks) avg() is correct — leave those and just warn.
         // Only the plain `agg(key)` form is auto-flipped; the
-        // `agg(key, filter:…)` form is left as-is and warned.
+        // `agg(key, filter:…)` form is left as-is and warned. Nor when the
+        // classic key names another statistic (`get_records_success_average`):
+        // classic averaged, and avg() of the new key reproduced it on 150 of 151
+        // Lower and 88 of 88 Prod streams (2026-11-17).
         let effAgg = userAgg;
-        if (index.dac && userAgg !== 'sum' && userAgg !== 'count') {
+        if (index.dac && userAgg !== 'sum' && userAgg !== 'count' && !CLASSIC_NON_SUM_STAT.test(classicKey.split('_by_')[0]!)) {
           const stat = cloudwatchStatisticForNewKey(index.dac, newKey);
           if (stat === 'Sum') {
             if (trailing === ')' && isAdditiveSumMetric(newKey)) {
@@ -752,6 +758,7 @@ export function rewriteDql(input: string, index: RecipeIndex): RewriteResult {
   // A classicEntitySelector pass 1.5 could not translate stays classic — so
   // must the dimension handed to it.
   const pass2SelectorRegions = findSurvivingSelectorRegions(rewritten);
+  const pass2Comments = commentMask(rewritten);
   rewritten = rewritten.replace(ENTITY_DIM_PATTERN, (full, entityType: string, offset: number) => {
     if (isInsideRegion(offset, pass2NonSmartscapeRegions)) return full;
     if (isInsideRegion(offset, pass2SelectorRegions)) return full;
@@ -761,6 +768,11 @@ export function rewriteDql(input: string, index: RecipeIndex): RewriteResult {
       return full;
     }
     const mapping = lookupByDimRef(full);
+    // A type named only in a comment is not used. Alerts keep the classic
+    // config as a `/*CLASSIC ALERT CONFIG …*/` block whose dimensionKey names
+    // types like dt.entity.cloud:aws:rds:dbinstance; that alone blocked 5 lower
+    // alerts whose query uses dt.entity.custom_device (2026-11-17).
+    if (!mapping && pass2Comments[offset]) return full;
     if (!mapping) {
       warnings.push({
         kind: 'unmapped-entity-type',

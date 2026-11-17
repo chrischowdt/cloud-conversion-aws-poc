@@ -32,7 +32,17 @@ export interface ByClause {
  * `//` line comments and slash-star block comments.
  */
 export function codeMask(q: string): boolean[] {
+  return scanMasks(q).code;
+}
+
+/** For every index: is this character inside a `//` or slash-star comment? Strings are not comments. */
+export function commentMask(q: string): boolean[] {
+  return scanMasks(q).comment;
+}
+
+function scanMasks(q: string): { code: boolean[]; comment: boolean[] } {
   const mask = new Array<boolean>(q.length).fill(true);
+  const comment = new Array<boolean>(q.length).fill(false);
   let quote: string | null = null;
   for (let i = 0; i < q.length; i++) {
     const c = q[i]!;
@@ -44,17 +54,17 @@ export function codeMask(q: string): boolean[] {
     }
     if (c === '"' || c === "'") { quote = c; mask[i] = false; continue; }
     if (c === '/' && q[i + 1] === '/') {
-      while (i < q.length && q[i] !== '\n') { mask[i] = false; i++; }
+      while (i < q.length && q[i] !== '\n') { mask[i] = false; comment[i] = true; i++; }
       continue;
     }
     if (c === '/' && q[i + 1] === '*') {
       const stop = q.indexOf('*/', i + 2);
       const last = stop < 0 ? q.length - 1 : stop + 1;
-      for (let j = i; j <= last; j++) mask[j] = false;
+      for (let j = i; j <= last; j++) { mask[j] = false; comment[j] = true; }
       i = last;
     }
   }
-  return mask;
+  return { code: mask, comment };
 }
 
 /** Every `timeseries` command in the query, including ones nested in `append [ … ]`. */
