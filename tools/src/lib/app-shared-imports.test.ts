@@ -26,6 +26,7 @@ export const APP_SHARED_ENTRIES: string[] = [
   'lib/detector-gates.ts',
   'lib/approval-sync.ts',
   'lib/audit-drift.ts',
+  'lib/plan-signing.ts',
   'dynatrace/dql.ts',
   'dynatrace/settings.ts',
   'dynatrace/document.ts',
