@@ -14,10 +14,12 @@
 
 import { approvalFromCard, headerSyncedAt, queryHash, type Approval } from './approval-sync.ts';
 import { auditEventsQuery, ownerDrift, parseAuditRecords, type AuditEvent } from './audit-drift.ts';
-import { findApprovedTile, publishedPartsEqual } from './detector-publish.ts';
-import { parseReviewQuery } from './detector-notebook-read.ts';
+import { detectorValuesEqual, findApprovedTile, isAuthFailure, publishedPartsDiff, publishedPartsEqual } from './detector-publish.ts';
+import { isEffectivelyEmpty, parseReviewQuery } from './detector-notebook-read.ts';
 import { detectorQuery } from './detector-value.ts';
-import { parseReleaseRecords, releaseLogQuery, type ReleaseEntry } from './release-log.ts';
+import { errText, runPublishGates, type GateOutcome } from './detector-gates.ts';
+import { signPlan, verifyPlan, type SignedPlan } from './plan-signing.ts';
+import { parseReleaseRecords, releaseLogQuery, toBizEvent, type ReleaseAction, type ReleaseEntry } from './release-log.ts';
 import type { NoiseThresholds } from './health-flags.ts';
 import type { DqlResult } from '../dynatrace/dql.ts';
 import type { DocumentClient } from '../dynatrace/document.ts';
@@ -254,4 +256,226 @@ export async function loadBatch(batch: string, ctx: ReleaseCtx): Promise<BatchVi
   const view: BatchView = { ref, syncedAt: headerSyncedAt(header), alerts };
   if (recentOther) view.inProgressBy = { name: recentOther.operatorName, since: recentOther.at };
   return view;
+}
+
+// ─── check and publish one alert ──────────────────────────────────────────
+
+export interface PublishPlan {
+  objectId: string;
+  batch: string;
+  title: string;
+  /** The whole live value the plan was built from: a publish writes nothing if the alert differs from it. */
+  liveValue: Record<string, unknown>;
+  value: Record<string, unknown>;
+  schemaVersion?: string;
+  finalQuery: string;
+}
+
+export type CheckResult =
+  | { result: 'ready'; signed: SignedPlan<PublishPlan>; reasons: string[]; series?: number; entityColumn?: string; diff: GateOutcome['diff'] }
+  | { result: 'recorded' | 'skipped'; gate: string; reasons: string[]; stop?: true };
+
+export type PublishResult = { result: 'published' | 'recorded'; warning?: string } | { result: 'skipped' | 'failed'; reason: string; stop?: true };
+
+const DEFAULT_DEADLINE_MS = 100_000;
+
+/** Write one release-log entry; a failed write never fails the action, it comes back as a warning. */
+async function logEntry(
+  ctx: ReleaseCtx,
+  action: ReleaseAction,
+  e: { batch: string; objectId: string; title: string; reason?: string; queryHash?: string },
+): Promise<string | undefined> {
+  const entry: ReleaseEntry = {
+    action,
+    at: ctx.now().toISOString(),
+    tenant: ctx.tenant,
+    batch: e.batch,
+    objectId: e.objectId,
+    title: e.title,
+    operatorId: ctx.operator.id,
+    operatorName: ctx.operator.name,
+    appVersion: ctx.appVersion,
+  };
+  if (e.reason !== undefined) entry.reason = e.reason;
+  if (e.queryHash !== undefined) entry.queryHash = e.queryHash;
+  try {
+    await ctx.ingest([toBizEvent(entry)]);
+    return undefined;
+  } catch (err) {
+    return `the release log write failed: ${errText(err)}`;
+  }
+}
+
+const authStop = (e: unknown): string => `the app's token was refused (${errText(e)}); stop and tell the migration team`;
+
+/**
+ * Run every publish check for one alert and, when it passes, sign the value a
+ * publish would write. Never writes the alert (the server validation is a
+ * validateOnly PUT). Bounded by `deadlineMs`: past it, it answers "took too
+ * long" and writes nothing more.
+ */
+export async function checkAlert(batch: string, objectId: string, ctx: ReleaseCtx): Promise<CheckResult> {
+  const state = { cancelled: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<CheckResult>((resolve) => {
+    timer = setTimeout(() => {
+      state.cancelled = true;
+      resolve({
+        result: 'skipped',
+        gate: 'took too long',
+        reasons: ['the check took longer than the app allows; try again, or ask the migration team'],
+      });
+    }, ctx.deadlineMs ?? DEFAULT_DEADLINE_MS);
+  });
+  try {
+    return await Promise.race([checkInner(batch, objectId, ctx, state), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkInner(batch: string, objectId: string, ctx: ReleaseCtx, state: { cancelled: boolean }): Promise<CheckResult> {
+  let title = objectId;
+  const finish = async (action: 'checked' | 'recorded' | 'skipped', out: CheckResult): Promise<CheckResult> => {
+    if (state.cancelled) return out;
+    await logEntry(ctx, action, { batch, objectId, title, reason: action === 'skipped' ? out.reasons[0] : undefined });
+    return out;
+  };
+  const skip = (gate: string, reason: string) => finish('skipped', { result: 'skipped', gate, reasons: [reason] });
+
+  try {
+    const ref = await batchRef(batch, ctx);
+    if (ref.problem) return { result: 'skipped', gate: 'batch problem', reasons: [ref.problem] };
+    const sections = contentSections((await ctx.documents.getDocumentFull(ref.notebookId, true)).content);
+    if (!sections.some((s) => s.id === `review-${objectId}`)) return { result: 'skipped', gate: 'not in this batch', reasons: [`${objectId} has no card in ${batch}`] };
+    const card = (await cardsOf(sections, [objectId])).get(objectId)!;
+    title = card.title ?? objectId;
+    if (card.approval.state !== 'approved') return skip('not approved', approvalReason(card.approval));
+
+    let live;
+    try {
+      live = await ctx.settings.getObject(objectId);
+    } catch (e) {
+      if (e instanceof SettingsApiError && e.status === 404) return skip('the alert no longer exists', 'the alert no longer exists');
+      throw e;
+    }
+    const value = live.value ?? {};
+    if (typeof value.title === 'string' && value.title.trim()) title = value.title;
+    const liveQuery = detectorQuery(value);
+    if (liveQuery === undefined) return skip('the alert has no query input', 'the live alert has no query input, so there is nowhere to put the approved query');
+    const approved = card.approved ?? '';
+    if (isEffectivelyEmpty(approved)) return skip('empty query', 'empty query: the approved tile holds nothing but comments and whitespace');
+
+    const alreadyRunsApproved = liveQuery.trim() === approved.trim();
+    if (!alreadyRunsApproved) {
+      const since = driftSince(ref.createdTime, card.approval);
+      const events = parseAuditRecords((await ctx.dql(auditEventsQuery([objectId], since))).records);
+      const drift = ownerDrift(events, since, ctx.appUserId);
+      if (drift.drift) return skip('changed by owner', ownerChangeReason(drift.at, drift.by));
+    }
+
+    const updateToken = typeof live.updateToken === 'string' ? live.updateToken : undefined;
+    const schemaVersion = typeof live.schemaVersion === 'string' ? live.schemaVersion : undefined;
+    const gates = await runPublishGates(
+      {
+        objectId,
+        live: { value, updateToken, schemaVersion },
+        liveQuery,
+        approved,
+        override: card.approval.state === 'approved' ? card.approval.override : undefined,
+        alreadyRunsApproved,
+        notes: [],
+      },
+      { run: (q, w) => ctx.dql(q, w), validate: (id, body) => ctx.settings.putObject(id, body, { validateOnly: true }) },
+    );
+    if (gates.result === 'skipped') return finish('skipped', { result: 'skipped', gate: gates.gate, reasons: gates.reasons });
+    if (gates.result === 'recorded') return finish('recorded', { result: 'recorded', gate: gates.gate, reasons: gates.reasons });
+
+    const plan: PublishPlan = { objectId, batch, title, liveValue: value, value: gates.value!, finalQuery: gates.finalQuery ?? approved };
+    if (schemaVersion) plan.schemaVersion = schemaVersion;
+    const signed = await signPlan(plan, ctx.signingSecret, ctx.now());
+    const out: CheckResult = { result: 'ready', signed, reasons: gates.reasons, diff: gates.diff };
+    if (gates.series !== undefined) out.series = gates.series;
+    if (gates.entityColumn) out.entityColumn = gates.entityColumn;
+    return finish('checked', out);
+  } catch (e) {
+    if (isAuthFailure(e)) return { result: 'skipped', gate: 'not allowed', reasons: [authStop(e)], stop: true };
+    return skip('the check failed', `the check failed: ${errText(e)}`);
+  }
+}
+
+/**
+ * Write one checked alert. Only a value `checkAlert` signed in the last 30
+ * minutes is written, only onto the exact live value it was checked against,
+ * with that re-read's updateToken. A 5xx or lost answer is settled by one
+ * re-read, never re-sent; a 401/403 stops the batch.
+ */
+export async function publishAlert(signed: unknown, ctx: ReleaseCtx): Promise<PublishResult> {
+  const v = await verifyPlan<PublishPlan>(signed, ctx.signingSecret, ctx.now());
+  if (!v.ok) {
+    const reason =
+      v.reason === 'expired'
+        ? 'the check is more than 30 minutes old; check it again'
+        : 'the check was altered or is unreadable; check it again';
+    return { result: 'skipped', reason };
+  }
+  const plan = v.plan;
+  const ids = { batch: plan.batch, objectId: plan.objectId, title: plan.title };
+  const done = async (result: 'published' | 'recorded', warning?: string): Promise<PublishResult> => {
+    const logWarning = await logEntry(ctx, result, { ...ids, queryHash: await queryHash(detectorQuery(plan.value) ?? plan.finalQuery) });
+    const warnings = [warning, logWarning && `${result}, but ${logWarning}`].filter(Boolean);
+    return warnings.length ? { result, warning: warnings.join('; ') } : { result };
+  };
+  const fail = async (reason: string, stop?: true): Promise<PublishResult> => {
+    if (!stop) await logEntry(ctx, 'failed', { ...ids, reason });
+    return stop ? { result: 'failed', reason, stop } : { result: 'failed', reason };
+  };
+  const skip = async (reason: string): Promise<PublishResult> => {
+    await logEntry(ctx, 'skipped', { ...ids, reason });
+    return { result: 'skipped', reason };
+  };
+
+  let live;
+  try {
+    live = await ctx.settings.getObject(plan.objectId);
+  } catch (e) {
+    if (isAuthFailure(e)) return fail(authStop(e), true);
+    if (e instanceof SettingsApiError && e.status === 404) return skip('the alert no longer exists');
+    return fail(`the alert could not be read: ${errText(e)}`);
+  }
+  const liveValue = live.value ?? {};
+  if (!detectorValuesEqual(liveValue, plan.liveValue)) {
+    if (publishedPartsEqual(liveValue, plan.value)) return done('recorded');
+    return skip('the alert changed since the check; check it again');
+  }
+
+  try {
+    await ctx.settings.putObject(plan.objectId, {
+      value: plan.value,
+      updateToken: typeof live.updateToken === 'string' ? live.updateToken : undefined,
+      schemaVersion: plan.schemaVersion,
+    });
+  } catch (e) {
+    if (isAuthFailure(e)) return fail(authStop(e), true);
+    if (e instanceof SettingsApiError && (e.status === 409 || e.status === 412)) return skip('the alert changed since the check; check it again');
+    let reread: Record<string, unknown> | undefined;
+    try {
+      reread = (await ctx.settings.getObject(plan.objectId)).value ?? {};
+    } catch {
+      reread = undefined;
+    }
+    if (reread && publishedPartsEqual(reread, plan.value)) return done('published', "the write's answer was lost; confirmed by re-reading");
+    return fail(`the write failed (${errText(e)}); not retried — re-read the alert before trying again`);
+  }
+
+  let stored: Record<string, unknown>;
+  try {
+    stored = (await ctx.settings.getObject(plan.objectId)).value ?? {};
+  } catch (e) {
+    return done('published', `written, but the re-read to confirm it failed (${errText(e)})`);
+  }
+  if (!publishedPartsEqual(stored, plan.value)) {
+    return fail(`the stored value differs from what was written (${publishedPartsDiff(stored, plan.value).join(', ')}); check the alert`);
+  }
+  return done('published');
 }
