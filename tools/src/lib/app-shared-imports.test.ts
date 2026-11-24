@@ -30,6 +30,7 @@ export const APP_SHARED_ENTRIES: string[] = [
   'lib/release-log.ts',
   'lib/health-flags.ts',
   'lib/alert-release.ts',
+  'lib/run-sequential.ts',
   'dynatrace/bizevents.ts',
   'dynatrace/dql.ts',
   'dynatrace/settings.ts',
