@@ -58,6 +58,17 @@ describe('planCardSync', () => {
     assert.equal(parseReviewCard(forced.markdown).status, 'Needs Review');
   });
 
+  it('a card a reviewer set to the same decision as the sheet is stamped, not left', () => {
+    // Measured on Lower 2026-11-24: ~470 cards carry a reviewer-typed status, almost all equal to the sheet.
+    const typed = withStatus(CARD, 'Ready to Publish');
+    const w = written(planCardSync(typed, { decision: 'Ready To Publish', reviewer: 'Alex' }, CTX));
+    assert.equal(parseReviewCard(w.markdown).status, 'Ready To Publish');
+    assert.equal(parseSyncLine(w.markdown)?.decision, 'Ready To Publish');
+    // The reviewer's notes are untouched.
+    const notesOf = (md: string) => md.slice(md.indexOf('**Notes:**'));
+    assert.equal(notesOf(w.markdown), notesOf(typed));
+  });
+
   it('a hand edit over an earlier sync is left too', () => {
     const synced = written(planCardSync(CARD, { decision: 'Needs Review' }, CTX)).markdown;
     const typed = withStatus(synced, 'Ready To Publish');

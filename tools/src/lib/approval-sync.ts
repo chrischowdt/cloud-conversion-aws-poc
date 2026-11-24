@@ -125,7 +125,10 @@ export function planCardSync(
   const card = parseReviewCard(cardMarkdown);
   const previous = parseSyncLine(cardMarkdown);
   const ours = previous ? card.status === previous.decision : card.status === DEFAULT_DECISION;
-  if (!ours && !ctx.force) return { action: 'hand-edited', cardStatus: String(card.status) };
+  // A status a reviewer typed that already says what the sheet says overwrites
+  // nothing of theirs: it is stamped. Only a typed status that disagrees is left.
+  const agrees = card.status === decision;
+  if (!ours && !agrees && !ctx.force) return { action: 'hand-edited', cardStatus: String(card.status) };
 
   const notes: string[] = [];
   let kept: OverrideCell | undefined = cell;

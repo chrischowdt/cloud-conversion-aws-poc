@@ -46,6 +46,7 @@ import { runMigrateVerify } from './commands/migrate-verify.ts';
 import { runMigrateRollback } from './commands/migrate-rollback.ts';
 import { runStageDetectors } from './commands/stage-detectors.ts';
 import { runPromoteDetectors } from './commands/migrate-promote-detectors.ts';
+import { runSyncApprovals } from './commands/sync-alert-approvals.ts';
 import { runVerifyDetectors } from './commands/migrate-verify-detectors.ts';
 import { runRollbackDetectors } from './commands/migrate-rollback-detectors.ts';
 import { parseBatches, parseIds, parseLimit } from './lib/detector-publish.ts';
@@ -254,6 +255,14 @@ COMMANDS
                     the alerts sheet. Stops at the first HTTP 401/403. Flags:
                     --batches (required), --ids, --limit, --force (needs --ids),
                     --tracker, --apply, --allow-env.
+  sync-alert-approvals
+                    Copy each alert's alerts-sheet decision (and publish_override)
+                    into its review card, for the release app. PREPARE (default)
+                    writes a report only; --apply --allow-env <env-id> writes
+                    each notebook locked to its version, then proves by re-read
+                    that only the cards changed. Cards edited by hand are left
+                    and listed. Flags: --tracker, --batches, --ids, --force
+                    (needs --ids), --apply, --allow-env.
   migrate-verify-detectors
                     Alert lane: re-read each promoted alert and compare its query
                     and event fields with what was published. Equal → status
@@ -786,6 +795,24 @@ async function main(): Promise<void> {
         limit: parseLimit(args.flags.get('limit')),
         apply: args.flags.get('apply') === true,
         force: args.flags.get('force') === true,
+        allowEnv: getString(args.flags, 'allow-env'),
+      });
+      return;
+    }
+    case 'sync-alert-approvals': {
+      // Notebook reads + writes (writes only with --apply): document:documents:read+write+admin.
+      const { baseUrl, token } = requireBaseAndToken(args.flags);
+      const tracker = trackerPath(args.flags);
+      if (!tracker) throw new Error('sync-alert-approvals needs the team workbook: --tracker <path> or DT_TRACKER_PATH.');
+      await runSyncApprovals({
+        outDir: tenantOut(args.flags, baseUrl),
+        baseUrl,
+        token,
+        trackerPath: tracker,
+        batches: parseBatches(args.flags.get('batches')),
+        ids: parseIds(args.flags.get('ids')),
+        force: args.flags.get('force') === true,
+        apply: args.flags.get('apply') === true,
         allowEnv: getString(args.flags, 'allow-env'),
       });
       return;

@@ -144,6 +144,20 @@ That creates `[MIGRATION REVIEW] AWS alerts — batch-NN` notebooks (25 alerts e
 - `--group-by-team` batches by the team prefix in the alert title instead.
 - `--restage` brings tool fixes to batches already out for review, in place (same notebook, link and sharing). It replaces only alerts nobody has touched: the card, query and verdict tiles must still be exactly as the tool last wrote them, and the alert's tracker row must have no decision, reviewer or notes. Everything else is kept as the reviewer left it. Prepare first; `--batches batch-14,batch-15` limits it. Snapshots go to `migration/detector-review/pre-restage/`.
 
+### Sync approvals before a release day
+
+The release app (`apps/alert-release`) can't read the workbook. It reads each alert's approval from its review card, so copy the sheet's decisions into the notebooks on the morning of a release day:
+
+```bash
+cct sync-alert-approvals --tracker "<path>"                              # prepare: report only
+cct sync-alert-approvals --tracker "<path>" --apply --allow-env <env-id> # write
+```
+
+- Each card's Status line gets the sheet's `decision`, plus a sync line holding the decision, any `publish_override` and a fingerprint of the tile's query. The app only counts an approval the sync wrote, for the query the tile still holds. If a reviewer edits the tile after the sync, the alert waits for the next sync.
+- A card whose status a reviewer typed and which **disagrees** with the sheet is left alone and listed in the report. Settle it in the sheet, then overwrite it with `--ids <id> --force`. A typed status that already agrees with the sheet is just stamped.
+- An override counts only on a Ready To Publish row with a `reviewer`. "Owner change reviewed" is the sign-off for an alert its owner changed after staging. The sync records when it first saw it, and the app counts owner changes only after that moment.
+- Only the cards and the batch header change. A re-read proves every other section is byte-identical. Snapshots go to `migration/approval-sync/pre/`; reports to `migration/approval-sync/{prepare,apply}/<stamp>/`.
+
 ### 4a. Publish a reviewed batch
 
 Once reviewers have set `decision` = *Ready To Publish* on the `alerts` sheet, `migrate-promote-detectors` publishes those alerts **in place**: the same detector, the same settings object. It never creates a second one. Only the **query** and the **event fields** change. The threshold, sliding window, severity, enabled state and the user the alert runs as stay exactly as the original alert has them, and a disabled alert stays disabled.
