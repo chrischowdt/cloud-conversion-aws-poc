@@ -429,8 +429,24 @@ describe('alerts-only columns: review_batch and publish_override', () => {
     for (const r of [2, 3]) {
       const dv = (ws.getCell(r, col) as any).dataValidation;
       assert.ok(dv, `row ${r} has a dropdown`);
-      assert.deepEqual(dv.formulae, ['"Publish per resource,Publish without entity"']);
+      assert.deepEqual(dv.formulae, [
+        '"Publish per resource,Publish without entity,Owner change reviewed,' +
+          'Owner change reviewed + Publish per resource,Owner change reviewed + Publish without entity"',
+      ]);
     }
+  });
+
+  it("the override dropdown lists the five values and stays within Excel's 255-character list limit", async () => {
+    const p = join(dir, 'alert-dropdown-limit.xlsx');
+    await upsertRows(p, [alertRow('A-1')], ALERTS_SHEET);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(p);
+    const ws = wb.getWorksheet(ALERTS_SHEET)!;
+    const dv = (ws.getCell(2, headerOf(ws).indexOf('publish_override') + 1) as any).dataValidation;
+    const list = String(dv.formulae[0]).replace(/^"|"$/g, '');
+    assert.equal(list.split(',').length, 5);
+    assert.ok(list.includes('Owner change reviewed'));
+    assert.ok(list.length <= 255, `list is ${list.length} characters`);
   });
 
   it('describes publish_override on the how-to sheet', async () => {

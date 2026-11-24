@@ -64,20 +64,48 @@ export function canonicalDecision(raw: string | undefined): DecisionState | unde
 
 /**
  * The `publish_override` vocabulary (alerts sheet; the dropdown on the cell
- * offers exactly these two words). It only lifts the "emits no entity" gate on
- * publishing an alert:
+ * offers exactly these values). The entity part lifts the "emits no entity"
+ * gate on publishing an alert:
  *   per-resource   — the reviewer accepts that the alert fires once per resource
  *   without-entity — the alert is not about one resource; it goes out unbound
+ * "Owner change reviewed" (alone or with an entity part) is the release app's
+ * sign-off for an alert whose owner changed its query after staging: a reviewer
+ * re-checked the approved query against the owner's version. The CLI ignores
+ * that part (it uses --force --ids instead).
  * Blank means "no override": the tool decides from its own checks.
  */
-export const PUBLISH_OVERRIDES = ['Publish per resource', 'Publish without entity'] as const;
+export const PUBLISH_OVERRIDES = [
+  'Publish per resource',
+  'Publish without entity',
+  'Owner change reviewed',
+  'Owner change reviewed + Publish per resource',
+  'Owner change reviewed + Publish without entity',
+] as const;
 export type PublishOverride = 'per-resource' | 'without-entity';
+export type PublishOverrideText = (typeof PUBLISH_OVERRIDES)[number];
+
+/** A parsed `publish_override` cell. */
+export interface OverrideCell {
+  entity?: PublishOverride;
+  ownerChangeReviewed: boolean;
+  /** The dropdown value it matched, as the dropdown spells it. */
+  text: PublishOverrideText;
+}
 
 // A Map, not an object literal: a typed `constructor` or `toString` must not
 // resolve to an inherited property.
-const PUBLISH_OVERRIDE_BY_TEXT = new Map<string, PublishOverride>([
-  ['publish per resource', 'per-resource'],
-  ['publish without entity', 'without-entity'],
+const OVERRIDE_BY_TEXT = new Map<string, OverrideCell>([
+  ['publish per resource', { entity: 'per-resource', ownerChangeReviewed: false, text: 'Publish per resource' }],
+  ['publish without entity', { entity: 'without-entity', ownerChangeReviewed: false, text: 'Publish without entity' }],
+  ['owner change reviewed', { entity: undefined, ownerChangeReviewed: true, text: 'Owner change reviewed' }],
+  [
+    'owner change reviewed + publish per resource',
+    { entity: 'per-resource', ownerChangeReviewed: true, text: 'Owner change reviewed + Publish per resource' },
+  ],
+  [
+    'owner change reviewed + publish without entity',
+    { entity: 'without-entity', ownerChangeReviewed: true, text: 'Owner change reviewed + Publish without entity' },
+  ],
 ]);
 
 /**
@@ -87,8 +115,15 @@ const PUBLISH_OVERRIDE_BY_TEXT = new Map<string, PublishOverride>([
  * must not guess the nearest word: an override authorizes a publish the tool
  * would not make by itself, so a typo must never become one.
  */
-export function parsePublishOverride(cell: string | undefined): PublishOverride | 'invalid' | undefined {
+export function parseOverrideCell(cell: string | undefined): OverrideCell | 'invalid' | undefined {
   const cleaned = (cell ?? '').trim().toLowerCase().replace(/[.,;]+$/, '');
   if (!cleaned) return undefined;
-  return PUBLISH_OVERRIDE_BY_TEXT.get(cleaned) ?? 'invalid';
+  const hit = OVERRIDE_BY_TEXT.get(cleaned);
+  return hit ? { ...hit } : 'invalid';
+}
+
+/** The entity part of a `publish_override` cell (see `parseOverrideCell`). */
+export function parsePublishOverride(cell: string | undefined): PublishOverride | 'invalid' | undefined {
+  const parsed = parseOverrideCell(cell);
+  return parsed === 'invalid' ? 'invalid' : parsed?.entity;
 }
