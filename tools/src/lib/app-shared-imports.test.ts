@@ -29,6 +29,7 @@ export const APP_SHARED_ENTRIES: string[] = [
   'lib/plan-signing.ts',
   'lib/release-log.ts',
   'lib/health-flags.ts',
+  'lib/alert-release.ts',
   'dynatrace/bizevents.ts',
   'dynatrace/dql.ts',
   'dynatrace/settings.ts',
