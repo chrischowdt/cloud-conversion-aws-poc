@@ -34,7 +34,8 @@ export function canonicalJson(v: unknown): string {
 
 const encoder = new TextEncoder();
 
-function keyFor(secret: string, usage: 'sign' | 'verify'): Promise<CryptoKey> {
+// Return type inferred: tools/ has no DOM lib, so the CryptoKey name isn't in scope.
+function keyFor(secret: string, usage: 'sign' | 'verify') {
   return globalThis.crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, [usage]);
 }
 
