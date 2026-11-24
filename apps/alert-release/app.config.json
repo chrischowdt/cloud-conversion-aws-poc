@@ -1,0 +1,13 @@
+{
+  "$schema": "./.dt-app/app.config.schema.json",
+  "environmentUrl": "https://nic55601.apps.dynatrace.com/",
+  "app": {
+    "name": "AWS alert release",
+    "version": "0.1.0",
+    "description": "Release reviewed AWS alert batches (migration to the new AWS integration). Temporary: uninstalled when the migration ends.",
+    "id": "my.cct.alert.release",
+    "scopes": [
+      { "name": "app-settings:objects:read", "comment": "Read the connection setting (token, signing secret, thresholds)" }
+    ]
+  }
+}

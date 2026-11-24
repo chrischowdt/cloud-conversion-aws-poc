@@ -1,0 +1,88 @@
+{
+  "$schema": "https://developer.dynatrace.com/docs-assets/schema_strict_apps.json",
+  "dynatrace": "1",
+  "schemaId": "connection",
+  "version": "1.0.0",
+  "summaryPattern": "Release connection",
+  "displayName": "Release connection",
+  "description": "The service user's platform token and settings the release app's server functions use. Operators need read access to this object; they only ever see the secrets masked.",
+  "multiObject": false,
+  "ordered": false,
+  "ownerBasedAccessControl": true,
+  "properties": {
+    "token": {
+      "displayName": "Platform token",
+      "description": "Platform token of the migration service user. Every tenant call the app makes uses it.",
+      "type": "secret",
+      "nullable": false,
+      "default": "",
+      "constraints": [
+        { "type": "LENGTH", "customMessage": "Paste the whole platform token.", "minLength": 20, "maxLength": 1000 }
+      ]
+    },
+    "signingSecret": {
+      "displayName": "Signing secret",
+      "description": "A random value of 32 characters or more. The app signs publish plans with it.",
+      "type": "secret",
+      "nullable": false,
+      "default": "",
+      "constraints": [
+        { "type": "LENGTH", "customMessage": "Use at least 32 random characters.", "minLength": 32, "maxLength": 200 }
+      ]
+    },
+    "environmentUrl": {
+      "displayName": "Environment URL",
+      "description": "This environment's URL, e.g. https://<env-id>.apps.dynatrace.com. The app refuses to run when it doesn't match where it is installed.",
+      "type": "text",
+      "subType": "url",
+      "nullable": false,
+      "default": "",
+      "forceSecretResubmission": true,
+      "constraints": [
+        { "type": "PATTERN", "customMessage": "Use https:// and no trailing slash.", "pattern": "^https://.*[^/]$" }
+      ]
+    },
+    "appUserId": {
+      "displayName": "Service user id",
+      "description": "The id the audit log records for the service user's changes, so the app can tell its own writes apart.",
+      "type": "text",
+      "nullable": false,
+      "default": ""
+    },
+    "ratio": {
+      "displayName": "Noisy: times the pre-publish events",
+      "description": "Flag an alert as noisy when it raised more than this many times the events of the same period before publishing.",
+      "type": "float",
+      "nullable": false,
+      "default": 3
+    },
+    "minEvents": {
+      "displayName": "Noisy: minimum events",
+      "description": "The ratio rule only applies from this many events.",
+      "type": "integer",
+      "nullable": false,
+      "default": 5
+    },
+    "perDayNoBaseline": {
+      "displayName": "Noisy: events per day without a baseline",
+      "description": "With no events before publishing, flag above this many events a day.",
+      "type": "integer",
+      "nullable": false,
+      "default": 10
+    },
+    "entities": {
+      "displayName": "Storm: entities",
+      "description": "Flag a storm when more than this many entities raised events.",
+      "type": "integer",
+      "nullable": false,
+      "default": 25
+    }
+  },
+  "constraints": [
+    {
+      "type": "SECRET_RESUBMISSION",
+      "customMessage": "For security, re-enter the token and signing secret when you change the environment URL.",
+      "checkAllProperties": false
+    }
+  ]
+}
