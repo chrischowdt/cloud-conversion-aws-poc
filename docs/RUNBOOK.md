@@ -158,6 +158,15 @@ cct sync-alert-approvals --tracker "<path>" --apply --allow-env <env-id> # write
 - An override counts only on a Ready To Publish row with a `reviewer`. "Owner change reviewed" is the sign-off for an alert its owner changed after staging. The sync records when it first saw it, and the app counts owner changes only after that moment.
 - Only the cards and the batch header change. A re-read proves every other section is byte-identical. Snapshots go to `migration/approval-sync/pre/`; reports to `migration/approval-sync/{prepare,apply}/<stamp>/`.
 
+After operators release, bring their log onto the sheet:
+
+```bash
+cct reconcile-alert-releases --tracker "<path>"           # print
+cct reconcile-alert-releases --tracker "<path>" --apply   # write the alerts sheet
+```
+
+It writes `status`/`decision`/`promoted_at` (promoted + Published, or rolled-back + Needs Review) and the reason of a later skip, only for rows already on the sheet. Running it again writes the same values.
+
 ### 4a. Publish a reviewed batch
 
 Once reviewers have set `decision` = *Ready To Publish* on the `alerts` sheet, `migrate-promote-detectors` publishes those alerts **in place**: the same detector, the same settings object. It never creates a second one. Only the **query** and the **event fields** change. The threshold, sliding window, severity, enabled state and the user the alert runs as stay exactly as the original alert has them, and a disabled alert stays disabled.

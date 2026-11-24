@@ -47,6 +47,7 @@ import { runMigrateRollback } from './commands/migrate-rollback.ts';
 import { runStageDetectors } from './commands/stage-detectors.ts';
 import { runPromoteDetectors } from './commands/migrate-promote-detectors.ts';
 import { runSyncApprovals } from './commands/sync-alert-approvals.ts';
+import { RECONCILE_DEFAULT_SINCE, runReconcileReleases } from './commands/reconcile-alert-releases.ts';
 import { runVerifyDetectors } from './commands/migrate-verify-detectors.ts';
 import { runRollbackDetectors } from './commands/migrate-rollback-detectors.ts';
 import { parseBatches, parseIds, parseLimit } from './lib/detector-publish.ts';
@@ -263,6 +264,11 @@ COMMANDS
                     that only the cards changed. Cards edited by hand are left
                     and listed. Flags: --tracker, --batches, --ids, --force
                     (needs --ids), --apply, --allow-env.
+  reconcile-alert-releases
+                    Bring the release app's log (business events) onto the
+                    alerts sheet: promoted/Published, rolled-back/Needs Review,
+                    skip reasons. Prints by default; --apply writes the sheet.
+                    Flags: --tracker, --since (default 2026-11-24), --apply.
   migrate-verify-detectors
                     Alert lane: re-read each promoted alert and compare its query
                     and event fields with what was published. Equal → status
@@ -814,6 +820,20 @@ async function main(): Promise<void> {
         force: args.flags.get('force') === true,
         apply: args.flags.get('apply') === true,
         allowEnv: getString(args.flags, 'allow-env'),
+      });
+      return;
+    }
+    case 'reconcile-alert-releases': {
+      // Business-event read (storage:bizevents:read); writes the alerts sheet only with --apply.
+      const { baseUrl, token } = requireBaseAndToken(args.flags);
+      const tracker = trackerPath(args.flags);
+      if (!tracker) throw new Error('reconcile-alert-releases needs the team workbook: --tracker <path> or DT_TRACKER_PATH.');
+      await runReconcileReleases({
+        baseUrl,
+        token,
+        trackerPath: tracker,
+        sinceIso: getString(args.flags, 'since') ?? RECONCILE_DEFAULT_SINCE,
+        apply: args.flags.get('apply') === true,
       });
       return;
     }
