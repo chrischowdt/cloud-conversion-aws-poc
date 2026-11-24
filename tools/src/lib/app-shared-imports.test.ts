@@ -23,6 +23,7 @@ export const APP_SHARED_ENTRIES: string[] = [
   'lib/output-lint.ts',
   'lib/dql-command.ts',
   'lib/env-id.ts',
+  'lib/detector-gates.ts',
   'dynatrace/dql.ts',
   'dynatrace/settings.ts',
   'dynatrace/document.ts',
