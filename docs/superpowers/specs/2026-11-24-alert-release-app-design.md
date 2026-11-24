@@ -106,14 +106,21 @@ A new command in `tools/`: `sync-alert-approvals [--batches …] [--apply --allo
 - Writes are version-locked per notebook. After each write, a re-read proves every other section is byte-identical; this is the restage's guard, reused. A version conflict, such as a reviewer saving at that moment, means re-read, re-plan, retry a few times, then report. It defaults to PREPARE; `--apply` writes.
 - The time of the last sync is written into each batch notebook's header card. The app shows it as "approvals as of <date>".
 - **Owner change reviewed.** A new `publish_override` choice for an alert skipped because its owner changed the query after staging. A reviewer re-checks the approved query against the owner's new version, then sets it.
-  - The sync writes `owner change reviewed <date>` into the sync line, with the date the sync first saw the override. Later syncs keep that date, never move it forward, so a further owner change after the sign-off still blocks.
+  - The sync writes `owner change reviewed <timestamp>` into the sync line, with the moment the sync first saw the override. Later syncs keep that timestamp, never move it forward, so a further owner change after the sign-off still blocks.
   - The app's drift check ignores query and event-field changes up to that date.
   - Like the existing overrides, it's honoured only on a Ready To Publish row with `reviewer` filled.
   - The dropdown also gets `Owner change reviewed + Publish per resource` and `Owner change reviewed + Publish without entity`, for alerts that need both (`PUBLISH_OVERRIDES` in `lib/decision-states.ts`, and the column's validation in `lib/tracker-xlsx.ts`).
 
 ### 2. The app (`apps/alert-release/`, a new dt-app project)
 
-**Connection setting.** An app settings schema `connection` holds a secret `token` and the tenant's URL. Chris creates the object once per tenant and grants operators read on it.
+**Connection setting.** An app settings schema `connection` holds:
+- `token`, secret;
+- `signingSecret`, secret;
+- the tenant's URL;
+- the service user's id, so the app can tell its own writes in the audit log;
+- the noise thresholds.
+
+Chris creates the object once per tenant and grants operators read on it.
 
 **Server functions.** Each handles one alert, or one read, per call, and makes every tenant call with the token.
 
@@ -122,16 +129,22 @@ A new command in `tools/`: `sync-alert-approvals [--batches …] [--apply --allo
 | `list-batches` | Finds the batch notebooks by name (`[MIGRATION REVIEW] AWS alerts — batch-NN`, Document API with admin access). Reads their cards: title, alert id, synced approval, override. Joins the release log and the live alerts into one state per alert. |
 | `check-alert` | Runs the publish checks for one alert (below) and returns either a skip reason or a **plan**: the value to write, the live value it was built from, and a human summary. The plan is signed (HMAC-SHA256 with a secret kept in the connection setting) and stamped with a time. |
 | `publish-alert` | Takes the signed plan and refuses it if the signature fails or it's older than 30 minutes. Re-reads the alert and skips if the alert has changed at all since the check (`detectorValuesEqual`). Then a PUT with that re-read's `updateToken`, a re-read and compare (`publishedPartsEqual`), and one release-log event. A 5xx or no answer is settled by one re-read, never re-sent. Any 401 or 403 stops the batch run. |
-| `rollback-alert` | Finds the publish in the audit log by content: the latest UPDATE whose `json_after` query and event fields equal the live ones and whose `json_before` differs, whoever made it. So it rolls back a CLI publish too. Refuses if the query or event fields changed since; otherwise puts the `json_before` query input and event properties back onto the current live value (`restoreValue`), so later owner edits survive. One release-log event. |
+| `rollback-alert` | Finds the app's own latest publish in the audit log: the latest UPDATE by the app's service user that changed the query. Refuses if the live query or event fields differ from that event's `json_after` (someone edited it since), or if there is no such event. A CLI publish is rolled back with the CLI. Otherwise puts the `json_before` query input and event properties back onto the current live value (`restoreValue`), so later owner edits survive. One release-log event. |
 | `health` | Per published alert in a batch: Davis events since publishing (`dt.davis.events` by `dt.settings.object_id`) against the same length of time before publishing, how many entities are affected, the longest open event, open/close flapping, and `ANOMALY_DETECTOR_STATUS_EVENT` errors and warnings since publishing (the runbook 4d query). |
 
 **The checks in `check-alert`, in order** (from `migrate-promote-detectors`, except where marked):
 
 1. Approved: the card's synced status is Ready To Publish, and the tile's query matches the sync line's hash (**new**: sync-line rule).
 2. Live equals the approved query, or a query an earlier publish wrote (from the app or the CLI), recognised by content: **recorded** as already published, no write.
-3. **Drift, from the audit log (new), by content.** Drift means an audit UPDATE after the batch notebook's creation time that changed the **query input or the event-template properties**. It is judged by diffing those parts of `json_before` and `json_after`, never by who made the change. That makes it a skip: "changed by <user> on <date>". A DELETE is a skip as well ("deleted"). Threshold, enabled or other analyzer changes are not drift, since the publish carries them over from live, as the CLI did.
+3. **Drift, from the audit log (new).** Drift means an audit UPDATE after the batch notebook's creation time, made by anyone **other than the app's own service user**, that changed the **query input**. It is judged by comparing the query in that event's `json_before` and `json_after`. That makes it a skip: "changed by <user> on <date>".
+   - The app's own writes (publish, rollback) are never drift. Without that, an alert published and rolled back would read as changed by its owner forever.
+   - Event-template edits are not drift. The publish rebuilds event fields from the live alert's properties, so an owner's title edit is carried over, not overwritten.
+   - Threshold, enabled and other analyzer changes are not drift either, since the publish carries them over from live, as the CLI did.
+   - An alert that no longer exists is skipped when it's read (HTTP 404).
 
-   An identity is only a label, so the migration team's own earlier writes are judged the same way. A one-off fix that changed queries after staging counts as drift. On Lower none did: 1,051 of 1,052 rebuilt baselines match. The deferred Prod per-entity-split fix would, if applied after the 11-16 Prod notebooks; those alerts would then need the "Owner change reviewed" sign-off. A sign-off on the alert means drift counts only from its sign-off date (section 1). The app gives no migrated/edited label, because that needs the rewriter's recipe index.
+   _(Amended 2026-11-24 while planning: the first version judged by content regardless of who, and counted event-field changes.)_
+
+   Every identity other than the app's counts, including the migration team's own earlier writes. A one-off fix that changed queries after staging counts as drift. On Lower none did: 1,051 of 1,052 rebuilt baselines match. The deferred Prod per-entity-split fix would, if applied after the 11-16 Prod notebooks; those alerts would then need the "Owner change reviewed" sign-off. A sign-off on the alert means drift counts only from its sign-off date (section 1). The app gives no migrated/edited label, because that needs the rewriter's recipe index.
 4. Empty or commented-out query; blocking lint.
 5. The approved query runs over 2 hours.
 6. Entity: `resolveBinding`'s 7-day check, then `decideEntity` with the synced override.
@@ -190,7 +203,7 @@ The log goes to the default business-event bucket (400 days on Lower); no bucket
 
 The one-alert publish flow comes out of `commands/migrate-promote-detectors.ts` into a fetch-only module in `tools/src/lib/` with no file I/O. The app imports it, and the existing checks, directly from `tools/src/lib`, not a copy.
 
-**The app is the only release path.** The CLI detector commands (`migrate-promote-detectors`, `-verify-`, `-rollback-`) stay in the repo and their tests keep passing, but they aren't used for releases. They don't switch to audit-log drift and don't write the release log. If the migration lead publishes from the CLI in an emergency, the app sees it by content (check 2), can roll it back (from the audit log), and reconcile picks it up as a live alert on the approved query.
+**The app is the only release path.** The CLI detector commands (`migrate-promote-detectors`, `-verify-`, `-rollback-`) stay in the repo and their tests keep passing, but they aren't used for releases. They don't switch to audit-log drift and don't write the release log. If the migration lead publishes from the CLI in an emergency, the app recognises it when the live query equals the approved one (check 2). Otherwise the app reads it as drift by the lead's identity, which the lead can sign off. Such an alert is rolled back with the CLI.
 
 Nothing has been published from the CLI yet, so there are no local publish records to carry over.
 
