@@ -13,7 +13,7 @@ describe('runSequential', () => {
     const r = await runSequential(['a', 'b', 'c'], async (id) => {
       calls.push(id);
       return { n: calls.length };
-    }, (id, res) => seen.push([id, res.n]));
+    }, (id, res) => seen.push([id, 'n' in res ? res.n : -1]));
     assert.equal(r, 'done');
     assert.deepEqual(calls, ['a', 'b', 'c']);
     assert.deepEqual(seen, [['a', 1], ['b', 2], ['c', 3]]);
