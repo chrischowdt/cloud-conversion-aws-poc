@@ -13,8 +13,9 @@
  */
 
 import { approvalFromCard, headerSyncedAt, queryHash, type Approval } from './approval-sync.ts';
-import { auditEventsQuery, ownerDrift, parseAuditRecords, type AuditEvent } from './audit-drift.ts';
-import { detectorValuesEqual, findApprovedTile, isAuthFailure, publishedPartsDiff, publishedPartsEqual } from './detector-publish.ts';
+import { auditEventsQuery, ownerDrift, parseAuditRecords, rollbackSource, type AuditEvent } from './audit-drift.ts';
+import { detectorValuesEqual, findApprovedTile, isAuthFailure, publishedPartsDiff, publishedPartsEqual, restoreValue } from './detector-publish.ts';
+import { eventsQuery, healthFlags, statusQuery, type AlertHealth, type HealthFlag } from './health-flags.ts';
 import { isEffectivelyEmpty, parseReviewQuery } from './detector-notebook-read.ts';
 import { detectorQuery } from './detector-value.ts';
 import { errText, runPublishGates, type GateOutcome } from './detector-gates.ts';
@@ -478,4 +479,123 @@ export async function publishAlert(signed: unknown, ctx: ReleaseCtx): Promise<Pu
     return fail(`the stored value differs from what was written (${publishedPartsDiff(stored, plan.value).join(', ')}); check the alert`);
   }
   return done('published');
+}
+
+// ─── roll back one alert, and its health ──────────────────────────────────
+
+export type RollbackResult = { result: 'rolled-back'; warning?: string } | { result: 'refused' | 'failed'; reason: string; stop?: true };
+
+/**
+ * Put back the query and event fields the app's own latest publish replaced,
+ * onto the CURRENT live value, so later owner edits outside them (threshold,
+ * enabled) survive. Refused when the query or event fields changed since that
+ * publish, or when the audit log shows no app publish (yet: it can lag a few
+ * minutes). A CLI publish is rolled back with the CLI.
+ */
+export async function rollbackAlert(batch: string, objectId: string, ctx: ReleaseCtx): Promise<RollbackResult> {
+  let title = objectId;
+  const refuse = (reason: string): RollbackResult => ({ result: 'refused', reason });
+  const fail = async (reason: string, stop?: true): Promise<RollbackResult> => {
+    if (!stop) await logEntry(ctx, 'failed', { batch, objectId, title, reason: `rollback: ${reason}` });
+    return stop ? { result: 'failed', reason, stop } : { result: 'failed', reason };
+  };
+
+  const ref = await batchRef(batch, ctx);
+  if (ref.problem) return refuse(ref.problem);
+  let live;
+  try {
+    live = await ctx.settings.getObject(objectId);
+  } catch (e) {
+    if (isAuthFailure(e)) return fail(authStop(e), true);
+    if (e instanceof SettingsApiError && e.status === 404) return refuse('the alert no longer exists');
+    return fail(`the alert could not be read: ${errText(e)}`);
+  }
+  const liveValue = live.value ?? {};
+  if (typeof liveValue.title === 'string' && liveValue.title.trim()) title = liveValue.title;
+
+  let events: AuditEvent[];
+  try {
+    events = parseAuditRecords((await ctx.dql(auditEventsQuery([objectId], ref.createdTime))).records);
+  } catch (e) {
+    if (isAuthFailure(e)) return fail(authStop(e), true);
+    return fail(`the audit log could not be read: ${errText(e)}`);
+  }
+  const source = rollbackSource(events, ctx.appUserId, liveValue);
+  if (!source.ok) {
+    if (source.reason === 'no-app-publish') {
+      return refuse('no publish by this app found; the audit log can take a few minutes, so try again shortly. A CLI publish is rolled back with the CLI.');
+    }
+    return refuse(`edited by ${source.by ?? 'someone'} on ${(source.at ?? '').slice(0, 10)} since it was published; ask the migration team`);
+  }
+
+  const value = restoreValue(liveValue, source.before);
+  try {
+    await ctx.settings.putObject(objectId, {
+      value,
+      updateToken: typeof live.updateToken === 'string' ? live.updateToken : undefined,
+      schemaVersion: typeof live.schemaVersion === 'string' ? live.schemaVersion : undefined,
+    });
+  } catch (e) {
+    if (isAuthFailure(e)) return fail(authStop(e), true);
+    if (e instanceof SettingsApiError && (e.status === 409 || e.status === 412)) return refuse('the alert changed while rolling back; try again');
+    let reread: Record<string, unknown> | undefined;
+    try {
+      reread = (await ctx.settings.getObject(objectId)).value ?? {};
+    } catch {
+      reread = undefined;
+    }
+    if (!(reread && publishedPartsEqual(reread, source.before))) {
+      return fail(`the write failed (${errText(e)}); not retried — re-read the alert before trying again`);
+    }
+  }
+
+  const stored = (await ctx.settings.getObject(objectId)).value ?? {};
+  if (!publishedPartsEqual(stored, source.before)) {
+    return fail(`the stored value differs from the pre-publish one (${publishedPartsDiff(stored, source.before).join(', ')}); check the alert`);
+  }
+  const logWarning = await logEntry(ctx, 'rollback', { batch, objectId, title });
+  return logWarning ? { result: 'rolled-back', warning: `rolled back, but ${logWarning}` } : { result: 'rolled-back' };
+}
+
+const num = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
+ * Events since the app published the alert against the same length of time
+ * before, its affected entities, and its run errors, with the noise flags.
+ */
+export async function alertHealth(batch: string, objectId: string, ctx: ReleaseCtx): Promise<AlertHealth & { flags: HealthFlag[] }> {
+  const ref = await batchRef(batch, ctx);
+  if (ref.problem) throw new Error(ref.problem);
+  const events = parseAuditRecords((await ctx.dql(auditEventsQuery([objectId], ref.createdTime))).records);
+  const ours = events.filter((e) => e.userId === ctx.appUserId && e.type === 'UPDATE' && queryOf(e.before) !== queryOf(e.after));
+  const publishedAt = ours[ours.length - 1]?.timestamp;
+  if (!publishedAt) throw new Error('no publish by this app found in the audit log (it can take a few minutes)');
+
+  const now = ctx.now();
+  const pubMs = Date.parse(publishedAt);
+  const span = Math.max(0, now.getTime() - pubMs);
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const since = (await ctx.dql(eventsQuery([objectId], iso(pubMs), iso(now.getTime())))).records;
+  const before = (await ctx.dql(eventsQuery([objectId], iso(pubMs - span), iso(pubMs)))).records;
+  const status = (await ctx.dql(statusQuery([objectId], iso(pubMs)))).records;
+
+  const h: AlertHealth = {
+    objectId,
+    publishedAt: iso(pubMs),
+    hoursSince: Math.round((span / 36e5) * 10) / 10,
+    eventsSince: since.reduce((s, r) => s + num(r['events']), 0),
+    eventsBefore: before.reduce((s, r) => s + num(r['events']), 0),
+    entitiesSince: since.filter((r) => r['entity'] !== null && r['entity'] !== undefined && r['entity'] !== '').length,
+    longestOpenMinutes: since.reduce((m, r) => Math.max(m, num(r['longestMinutes'])), 0),
+    maxEventsOneEntity: since.reduce((m, r) => Math.max(m, num(r['events'])), 0),
+    statusProblems: status.map((r) => ({
+      status: String(r['davis.anomaly_detector.status'] ?? ''),
+      message: String(r['davis.anomaly_detector.message'] ?? ''),
+      count: num(r['n']),
+    })),
+  };
+  return { ...h, flags: healthFlags(h, ctx.thresholds) };
 }
