@@ -39,8 +39,25 @@
  */
 
 import { codeMask, timeseriesCommands, topLevelBy, hasTopLevelBy, addByDimension } from './dql-command.ts';
-import type { DetectorRewriteResult } from './detector-rewrite.ts';
-import type { Warning } from './dql-rewriter.ts';
+// Structural types, not imports from detector-rewrite / dql-rewriter: the
+// release app bundles this module, and its build type-checks every file an
+// import (type-only included) reaches; the rewriter reaches node:fs.
+
+/** The warnings binding produces; structurally a dql-rewriter Warning. */
+export interface BindingWarning {
+  kind: 'alert-unbound' | 'alert-per-entity';
+  text: string;
+}
+
+/** The parts of a DetectorRewriteResult `applySourceBinding` reads and writes. */
+export interface BindableRewrite {
+  query: { rewritten: string } | null;
+  rewrittenValue: Record<string, unknown>;
+  eventTemplateChanges: Array<{ field: string; before: string; after: string }>;
+  transforms: Array<{ kind: string; before: string; after: string; detail?: string }>;
+  targetDim?: string;
+  changed: boolean;
+}
 
 export const SOURCE_ID_DIM = 'dt.smartscape_source.id';
 export const SOURCE_ID_BINDING = `{${SOURCE_ID_DIM}}`;
@@ -205,10 +222,10 @@ export interface BindingOutcome {
   /** Card text for a bound query. */
   note?: string;
   /** Why the alert stays unbound, or what to check about a binding. */
-  warning?: Warning;
+  warning?: BindingWarning;
 }
 
-const unbound = (why: string): Warning => ({
+const unbound = (why: string): BindingWarning => ({
   kind: 'alert-unbound',
   text: `This alert will not attach to an entity (BigPanda receives none): ${why}`,
 });
@@ -278,7 +295,7 @@ export async function resolveBinding(q: string, count: (q: string) => Promise<nu
  * Apply a VERIFIED candidate to a detector rewrite: the new query in the
  * detector value, the binding property, and the report entries.
  */
-export function applySourceBinding(r: DetectorRewriteResult, query: string, detail: string): void {
+export function applySourceBinding(r: BindableRewrite, query: string, detail: string): void {
   if (!r.query) return;
   const before = r.query.rewritten;
   r.query = { ...r.query, rewritten: query };

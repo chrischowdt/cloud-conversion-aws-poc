@@ -36,10 +36,12 @@ const encoder = new TextEncoder();
 
 // Return type inferred: tools/ has no DOM lib, so the CryptoKey name isn't in scope.
 function keyFor(secret: string, usage: 'sign' | 'verify') {
-  return globalThis.crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, [usage]);
+  return globalThis.crypto.subtle.importKey('raw', new Uint8Array(encoder.encode(secret)), { name: 'HMAC', hash: 'SHA-256' }, false, [usage]);
 }
 
-const message = (issuedAt: string, plan: unknown): Uint8Array => encoder.encode(`${issuedAt}\n${canonicalJson(plan)}`);
+// Copied into a fresh Uint8Array: TypeScript 6's WebCrypto types (the app's
+// build) refuse the encoder's Uint8Array<ArrayBufferLike> as a BufferSource.
+const message = (issuedAt: string, plan: unknown) => new Uint8Array(encoder.encode(`${issuedAt}\n${canonicalJson(plan)}`));
 
 export async function signPlan<T>(plan: T, secret: string, now: Date): Promise<SignedPlan<T>> {
   const issuedAt = now.toISOString();

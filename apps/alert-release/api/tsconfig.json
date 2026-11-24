@@ -4,6 +4,8 @@
     "moduleResolution": "bundler",
     "target": "esnext",
     "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
     "allowSyntheticDefaultImports": true,
     "lib": [
       "esnext",

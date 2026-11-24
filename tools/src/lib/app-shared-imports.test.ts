@@ -36,18 +36,15 @@ export const APP_SHARED_ENTRIES: string[] = [
   'dynatrace/document.ts',
 ];
 
-// A value import or re-export: `import … from '…'`, `export … from '…'`, a bare
-// `import '…'`. Type-only forms are erased by the bundler and skipped.
+// Any import or re-export: `import … from '…'`, `export … from '…'`, a bare
+// `import '…'`, type-only forms included. The bundler erases type imports, but
+// the app's build type-checks every file they reach, and a node: import there
+// fails it ("Cannot find name 'node:fs'", measured 2026-11-24).
 const IMPORT_RE = /^\s*(import|export)\s+(type\s+)?(?:[^'"]*?\sfrom\s+)?['"]([^'"]+)['"]/gm;
 
 function specifiersOf(file: string): string[] {
   const text = readFileSync(file, 'utf8');
-  const out: string[] = [];
-  for (const m of text.matchAll(IMPORT_RE)) {
-    if (m[2]) continue; // import type / export type
-    out.push(m[3]!);
-  }
-  return out;
+  return [...text.matchAll(IMPORT_RE)].map((m) => m[3]!);
 }
 
 function unsafeImports(entries: string[]): string[] {

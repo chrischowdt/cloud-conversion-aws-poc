@@ -44,7 +44,8 @@ const HEADER_PREFIX = '_Approvals synced from the tracker:';
 
 /** First 16 hex characters of SHA-256 over the trimmed query. */
 export async function queryHash(query: string): Promise<string> {
-  const bytes = new TextEncoder().encode(query.trim());
+  // A fresh Uint8Array: TypeScript 6's WebCrypto types refuse Uint8Array<ArrayBufferLike>.
+  const bytes = new Uint8Array(new TextEncoder().encode(query.trim()));
   const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
 }
