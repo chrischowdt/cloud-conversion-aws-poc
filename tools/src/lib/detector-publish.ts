@@ -11,11 +11,11 @@
  */
 
 import { SOURCE_ID_DIM, type BindingOutcome } from './detector-binding.ts';
-import { findQueryInput, type EventTemplateChange } from './detector-rewrite.ts';
+import { findQueryInput, type EventTemplateChange } from './detector-value.ts';
 import { PUBLISH_OVERRIDES, isReadyToPublish, parsePublishOverride, type PublishOverride } from './decision-states.ts';
-import { DETECTOR_MARKER_RE, parseOriginalBlock, parseReviewQuery } from './detector-notebook.ts';
+import { DETECTOR_MARKER_RE, parseOriginalBlock, parseReviewQuery } from './detector-notebook-read.ts';
 import { codeMask, timeseriesCommands } from './dql-command.ts';
-import { envIdFromBaseUrl } from './paths.ts';
+import { envIdFromBaseUrl } from './env-id.ts';
 import { SettingsApiError } from '../dynatrace/settings.ts';
 import { DqlError } from '../dynatrace/dql.ts';
 import { DocumentApiError } from '../dynatrace/document.ts';

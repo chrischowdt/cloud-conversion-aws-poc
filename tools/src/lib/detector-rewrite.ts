@@ -32,6 +32,7 @@ import {
 } from './dql-rewriter.ts';
 import { lookupClassicKey, type RecipeIndex } from './recipe-lookup.ts';
 import { emittedEntityColumn } from './detector-binding.ts';
+import { findInput, findQueryInput, type AnalyzerInput, type EventTemplateChange } from './detector-value.ts';
 
 /** What we did (or refused to do) to the detector's static threshold. */
 export interface ThresholdAction {
@@ -43,11 +44,7 @@ export interface ThresholdAction {
   metric?: string;
 }
 
-export interface EventTemplateChange {
-  field: string;
-  before: string;
-  after: string;
-}
+export type { EventTemplateChange } from './detector-value.ts';
 
 export interface DetectorRewriteResult {
   /** True when the query, event template, or threshold actually changed. */
@@ -73,37 +70,9 @@ const CLASSIC_KEY_RE =
 /** First `dt.smartscape.<type>` dim the rewritten query produced. */
 const SMARTSCAPE_DIM_RE = /dt\.smartscape\.([a-z0-9_]+)/;
 
-interface AnalyzerInput {
-  key?: string;
-  value?: string;
-}
-
-function findInput(inputs: AnalyzerInput[], key: string): AnalyzerInput | undefined {
-  return inputs.find((i) => i && i.key === key);
-}
-
-/**
- * The input that holds the detector's DQL. The Settings schema has stored it
- * under TWO keys: `query` and `query.expression`. Measured on nic55601 across
- * 1,605 detectors: `query` 828, `query.expression` 777 — so reading only the
- * first silently dropped ~464 AWS detectors from the rewriter and the stager
- * (they showed up in the scan, which accepts any DQL-looking input, but were
- * never converted or staged, and nothing reported the gap).
- *
- * Exact keys only: `query.filterSegments[0].id` is a segment id, not DQL.
- * `query` wins if a detector somehow carries both.
- */
-export function findQueryInput(inputs: AnalyzerInput[]): AnalyzerInput | undefined {
-  return findInput(inputs, 'query') ?? findInput(inputs, 'query.expression');
-}
-
-/** Pull the DQL query string out of a detector value, if present. */
-export function detectorQuery(value: Record<string, unknown>): string | undefined {
-  const analyzer = value?.analyzer as { input?: AnalyzerInput[] } | undefined;
-  const inputs = Array.isArray(analyzer?.input) ? analyzer!.input! : [];
-  const q = findQueryInput(inputs)?.value;
-  return typeof q === 'string' ? q : undefined;
-}
+// Reading a detector value (the query input, its two keys) lives in
+// detector-value.ts, which the release app bundles; re-exported here.
+export { findQueryInput, detectorQuery } from './detector-value.ts';
 
 /**
  * Rewrite `{dims:X}` placeholders whose X is a classic entity dim to the
