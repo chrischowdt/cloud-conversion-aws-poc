@@ -1215,8 +1215,61 @@ export function rewriteDql(input: string, index: RecipeIndex): RewriteResult {
   rewritten = nameBareEntityOperands(rewritten, transforms);
   rewritten = dedupeFieldsClauses(rewritten, transforms);
   rewritten = dedupeByClauses(rewritten, transforms);
+  rewritten = nullSafeNegatedTagMatches(rewritten, original, transforms);
 
   return { original, rewritten, transforms, warnings };
+}
+
+// ─── Late: a negated tag-record match stays true for an untagged resource ────
+//
+// Classic tags are an array, so `NOT matchesValue(tags, "[AWS]K:v")` is TRUE for a
+// resource without K. The record read `tags[K]` is null there, the predicate is
+// null, NOT null is null, and `filter` drops the resource. `filterOut` and `if()`
+// treat null like false, so only an explicit NOT changes the result. Measured on
+// sfz80352 2026-12-01 with `data record(…)`: `filter NOT matchesValue(t[K], "cuw")`
+// dropped the record without K; `NOT coalesce(…, false)` kept it. Found in the
+// dql alerts tests notebook and the Aurora replica-lag alert. Only predicates this
+// translation produced are wrapped: one the query already had is left as written.
+const NEGATED_TAG_READ = /(?:\btags|getNodeField\([^()]*"tags:aws"\)|`tags:aws`)\[[^\]]+\]|`aws\.tags\.[^`]+`|\baws\.tags\.[\w-]+/;
+function nullSafeNegatedTagMatches(input: string, original: string, transforms: Transform[]): string {
+  const wrap = (neg: string, gap: string, expr: string): string => {
+    transforms.push({
+      kind: 'entity-dim',
+      before: `${neg}${gap}${expr}`,
+      after: `${neg}${gap}coalesce(${expr}, false)`,
+      detail: 'negated tag match → null-safe: classic kept resources without the tag, a record read is null for them',
+    });
+    return `${neg}${gap}coalesce(${expr}, false)`;
+  };
+  let out = '';
+  let last = 0;
+  const call = /\b(NOT|not)(\s+)(?:matchesValue|matchesPhrase|contains|startsWith|endsWith|in)\(/g;
+  for (let m = call.exec(input); m; m = call.exec(input)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let quote: string | null = null;
+    let close = -1;
+    for (let i = open; i < input.length; i++) {
+      const ch = input[i]!;
+      if (quote) { if (ch === quote && input[i - 1] !== '\\') quote = null; continue; }
+      if (ch === '"' || ch === '`') { quote = ch; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')' && --depth === 0) { close = i; break; }
+    }
+    if (close < 0) continue;
+    const expr = input.slice(m.index + m[1]!.length + m[2]!.length, close + 1);
+    const firstArg = splitTopLevel(input.slice(open + 1, close))[0] ?? '';
+    if (!NEGATED_TAG_READ.test(firstArg) || original.includes(expr)) continue;
+    out += input.slice(last, m.index) + wrap(m[1]!, m[2]!, expr);
+    last = close + 1;
+    call.lastIndex = close + 1;
+  }
+  out += input.slice(last);
+  // `NOT tags[K] == "v"` — the classic `NOT in(tags, "[AWS]K:v")` after the key compare.
+  const tagRead = NEGATED_TAG_READ.source;
+  return out.replace(new RegExp(`\\b(NOT|not)(\\s+)((?:${tagRead})\\s*==\\s*(?:"[^"]*"|\\$\\w+))`, 'g'), (full, neg: string, gap: string, expr: string) =>
+    original.includes(expr) ? full : wrap(neg, gap, expr)
+  );
 }
 
 // ─── Pass 2.9: entity column filled with classic ids → dropped ───────────────

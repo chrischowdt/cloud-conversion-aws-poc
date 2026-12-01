@@ -81,6 +81,7 @@ Multi-pass regex pipeline that translates a classic DQL string into its Smartsca
 | 2.9 | **An entity column filled with classic ids is dropped.** Owner-written alerts on the new metrics bind by `fieldsAdd dt.entity.custom_device = if(…, "CUSTOM_DEVICE-…", else: "CUSTOM_DEVICE-…")`; after the dim swap the column holds ids no node has. Dropped only when every value is a classic id literal and nothing later reads the column; the series' own `dt.smartscape_source.id` is the entity. 5 nic55601 alerts; the BTN reviewer deleted the line by hand. | `dropClassicIdEntityColumns` (inline) |
 | 2.8 | Warn when `by:{dt.smartscape.X}` references a non-carrier dim | `metric-dim-carriers.ts` |
 | 3 | Flag `classicEntitySelector`, classic entity ID literals | inline |
+| — | **A negated tag match stays true for untagged resources** (last pass). Classic `NOT matchesValue(tags,"[AWS]K:v")` is true for a resource without K; the record read `tags[K]` (or `aws.tags.k`) is null there and `filter NOT null` drops it. A negated tag-record `matchesValue`/`contains`/`in`/`==` this translation produced becomes `NOT coalesce(…, false)`, which also works inside `timeseries … filter:{}` (sfz80352 ALB RequestCount: plain 350 of 352 groups, coalesce 351). `filterOut` and `if()` already treat null as false. A predicate the input already had is left alone. | `nullSafeNegatedTagMatches` (inline) |
 
 Each pass writes to `transforms[]` (what changed) and `warnings[]` (what the user needs to verify). Outputs are surfaced in the rewrite report.
 

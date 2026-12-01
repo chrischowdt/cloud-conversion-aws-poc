@@ -2469,6 +2469,40 @@ describe('alert batch-03 reviewer findings (2026-10-08)', () => {
     assert.match(rewriteDql(q('*team:etd*'), buildIndex([])).rewritten, /"tags:aws"\), "\*team:etd\*"\)/);
     assert.match(rewriteDql(q(String.raw`*\[AWS\]ApplicationCI\:cbs*`), buildIndex([])).rewritten, /\[ApplicationCI\], "cbs\*"\)/);
   });
+
+  // Classic `NOT matchesValue(tags, "[AWS]K:v")` is true for a resource without K. The record
+  // read is null there, NOT null is null and `filter` drops the resource (Prod, 2026-12-01:
+  // dql alerts tests, the Aurora replica-lag alert); coalesce keeps it.
+  it('keeps untagged resources when the classic tag match is negated', () => {
+    const r = rewriteDql(
+      'timeseries { avg(cloud.aws.applicationelb.target_response_time_by_availability_zone_target_group)}, by: { dt.entity.custom_device, TargetGroup}\n' +
+        '| fieldsAdd tags = entityAttr(dt.entity.custom_device, "tags")\n' +
+        '| filter NOT matchesValue(tags, "[AWS]ApplicationCI:cuw")\n' +
+        'and NOT matchesValue(tags, "[AWS]ApplicationCI:cwa")\n' +
+        'and NOT matchesValue(TargetGroup, "*ingress*")',
+      buildIndex([])
+    );
+    assert.match(r.rewritten, /NOT coalesce\(matchesValue\(tags\[ApplicationCI\], "cuw"\), false\)/);
+    assert.match(r.rewritten, /NOT coalesce\(matchesValue\(tags\[ApplicationCI\], "cwa"\), false\)/);
+    assert.match(r.rewritten, /NOT matchesValue\(TargetGroup, "\*ingress\*"\)/, 'a dimension that is never null stays as it was');
+  });
+
+  it('keeps untagged resources for a negated tag in() compare and contains()', () => {
+    const r = rewriteDql(
+      'timeseries e = sum(cloud.aws.lambda.errors_sum), by:{dt.entity.custom_device}\n' +
+        '| fieldsAdd tags = entityAttr(dt.entity.custom_device, "tags")\n' +
+        '| filter not in(tags, "[AWS]env:prd")\n| filter NOT contains(toString(tags), "ApplicationCI:bbt")',
+      buildIndex([])
+    );
+    assert.doesNotMatch(r.rewritten, /\bnot\s+tags\[/i);
+    assert.match(r.rewritten, /not coalesce\(tags\[env\] == "prd", false\)/);
+    assert.match(r.rewritten, /NOT coalesce\(contains\([^)]*\[ApplicationCI\], "bbt"\), false\)/);
+  });
+
+  it('leaves a negated tag-record match the query already had alone', () => {
+    const q = 'smartscapeNodes AWS_LAMBDA_FUNCTION\n| filter NOT matchesValue(tags[ApplicationCI], "cuw")';
+    assert.equal(rewriteDql(q, buildIndex([])).rewritten, q);
+  });
 });
 
 describe('tag keys are read with the casing resources actually use', () => {
