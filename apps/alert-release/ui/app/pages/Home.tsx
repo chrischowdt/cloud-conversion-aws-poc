@@ -31,7 +31,7 @@ export const Home = () => {
     <Flex flexDirection="column" padding={32} gap={16}>
       <Heading>AWS alert release — connection check</Heading>
       <Paragraph>
-        Checks that the app can reach the platform with the token in its Release connection setting. It reads one
+        Checks that the app can reach the platform with the token in its service user connection setting. It reads one
         audit event and writes one test business event; it changes no settings.
       </Paragraph>
       <Flex>

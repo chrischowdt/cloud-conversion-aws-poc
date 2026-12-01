@@ -14,6 +14,7 @@ import type {
 } from "../../../../tools/src/lib/alert-release.ts";
 import type { AlertHealth, HealthFlag } from "../../../../tools/src/lib/health-flags.ts";
 import type { SignedPlan } from "../../../../tools/src/lib/plan-signing.ts";
+import { isFunctionError } from "../../../../tools/src/lib/function-error.ts";
 
 export type { BatchRef, BatchView, CheckResult, PublishResult, RollbackResult };
 export type { AlertRow, AlertState } from "../../../../tools/src/lib/alert-release.ts";
@@ -33,7 +34,10 @@ async function call<T>(name: string, data?: unknown): Promise<T> {
     }
     throw new Error(message);
   }
-  return JSON.parse(text) as T;
+  const body: unknown = JSON.parse(text);
+  // A function's own error comes back as a result (the runtime would hide a throw's message).
+  if (isFunctionError(body)) throw new Error(body.functionError);
+  return body as T;
 }
 
 export const api = {

@@ -5,7 +5,7 @@ The **AWS alert release** app moves reviewed alerts to the new AWS integration, 
 ## What you need
 
 - Permission to **run the app** (ask the migration team).
-- Read access to the app's **Release connection** setting. The migration team grants this; you never see its contents.
+- Read access to the app's setting **AWS alert release: service user connection**. The migration team grants this; you never see the token it holds.
 
 Nothing to install.
 
@@ -66,6 +66,6 @@ The migration team, for anything held back, any stop, and every rollback.
 - **After releases:** run `cct reconcile-alert-releases --tracker "<workbook>"`, then add `--apply`, to bring the release log onto the alerts sheet.
 - **Setup per environment:**
   1. Install the app.
-  2. Create the Release connection: the service user's platform token, a 32+ character signing secret, the environment URL, the service user's id, and the thresholds.
+  2. In Settings, find **AWS alert release: service user connection** and add its one entry: the service user's platform token, a 32+ character signing secret, the environment URL, the service user's id, and the thresholds.
   3. Grant operators read on the connection object and permission to run the app.
 - **At the end of the migration:** uninstall the app. Nothing the alerts depend on lives in it. The release log stays in business events.

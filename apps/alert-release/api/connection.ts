@@ -1,5 +1,5 @@
 /**
- * The release functions' shared setup: read the Release connection setting
+ * The release functions' shared setup: read the connection setting ("AWS alert release: service user connection")
  * (secrets come back in plain text only here, in the app's own functions),
  * refuse to run against another environment, and build the tenant clients
  * with the service user's token. The logic itself is tools/src/lib, imported
@@ -34,7 +34,7 @@ export async function loadConnection(): Promise<Connection> {
   const res = await appSettingsObjectsClient.getEffectiveAppSettingsValues({ schemaId: 'connection' });
   const v = (res.items?.[0]?.value ?? {}) as Partial<Connection>;
   const missing = (['token', 'signingSecret', 'environmentUrl', 'appUserId'] as const).filter((k) => !v[k]);
-  if (missing.length) throw new Error(`The Release connection setting is missing: ${missing.join(', ')}. Ask the migration team.`);
+  if (missing.length) throw new Error(`The app's service user connection setting is missing: ${missing.join(', ')}. Ask the migration team.`);
   return {
     token: v.token!,
     signingSecret: v.signingSecret!,
@@ -50,7 +50,7 @@ export async function loadConnection(): Promise<Connection> {
 export async function loadContext(): Promise<ReleaseCtx> {
   const c = await loadConnection();
   if (trimSlash(getEnvironmentUrl()) !== c.environmentUrl) {
-    throw new Error('This app is connected to another environment (the Release connection names a different URL). Ask the migration team.');
+    throw new Error('This app is connected to another environment (its service user connection setting names a different URL). Ask the migration team.');
   }
   const user = getCurrentUserDetails();
   const dql = new DqlClient({ baseUrl: c.environmentUrl, token: c.token, pollBudgetMs: 90_000 });

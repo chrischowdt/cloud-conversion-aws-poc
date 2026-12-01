@@ -2,18 +2,18 @@
   "$schema": "https://developer.dynatrace.com/docs-assets/schema_strict_apps.json",
   "dynatrace": "1",
   "schemaId": "connection",
-  "version": "1.0.0",
-  "summaryPattern": "Release connection",
-  "displayName": "Release connection",
-  "description": "The service user's platform token and settings the release app's server functions use. Operators need read access to this object; they only ever see the secrets masked.",
+  "version": "1.0.1",
+  "summaryPattern": "Service user {appUserId} on {environmentUrl}",
+  "displayName": "AWS alert release: service user connection",
+  "description": "The AWS alert release app publishes reviewed AWS alerts to the new AWS integration. It makes every change with the migration service user's platform token, stored here, so the operators who release alerts need no rights of their own. The migration team sets this up once per environment and keeps exactly one entry. To let an operator use the app, give them read access to this entry (its Permissions). They see the token and signing secret masked and can't change anything here.",
   "multiObject": true,
   "maxObjects": 1,
   "ordered": false,
   "ownerBasedAccessControl": true,
   "properties": {
     "token": {
-      "displayName": "Platform token",
-      "description": "Platform token of the migration service user. Every tenant call the app makes uses it.",
+      "displayName": "Service user's platform token",
+      "description": "Platform token of the migration service user. Every read and write the app makes uses it; changes made with it show under that user in the audit log.",
       "type": "secret",
       "nullable": false,
       "default": "",
@@ -23,7 +23,7 @@
     },
     "signingSecret": {
       "displayName": "Signing secret",
-      "description": "A random value of 32 characters or more. The app signs publish plans with it.",
+      "description": "Any random value of 32 characters or more, e.g. from a password generator. The app signs each checked change with it, so only a change it checked itself in the last 30 minutes gets published. Nobody needs to remember it.",
       "type": "secret",
       "nullable": false,
       "default": "",
@@ -45,7 +45,7 @@
     },
     "appUserId": {
       "displayName": "Service user id",
-      "description": "The id the audit log records for the service user's changes, so the app can tell its own writes apart.",
+      "description": "The service user's id (a UUID, from Account Management > Identity & access management > Service users). The app uses it to tell its own changes in the audit log from an alert owner's.",
       "type": "text",
       "nullable": false,
       "default": ""
