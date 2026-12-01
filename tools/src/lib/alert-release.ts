@@ -300,8 +300,31 @@ export interface BatchSummary {
   error?: string;
 }
 
-const NOTEBOOK_READ_CONCURRENCY = 10;
+/**
+ * Notebooks read at once for the batch list. A batch notebook carries the
+ * stored results of its query runs (up to 4.7 MB of JSON on Lower, 98 MB for
+ * all 44), so each read is reduced to its approvals straight away and only a
+ * few are in memory together: a function has 256 MB.
+ */
+const NOTEBOOK_READ_CONCURRENCY = 5;
 const BATCH_RE = /^batch-\d+$/;
+
+/** What the batch list needs from one notebook: a few kilobytes, not its stored results. */
+interface NotebookApprovals {
+  ids: string[];
+  syncedAt?: string;
+  approved: Set<string>;
+}
+
+async function notebookApprovals(sections: Section[]): Promise<NotebookApprovals> {
+  const ids = reviewIdsOf(sections);
+  const header = sections.find((x) => typeof x.id === 'string' && x.id.startsWith('hdr-'))?.markdown ?? '';
+  const cards = await cardsOf(sections, ids);
+  const out: NotebookApprovals = { ids, approved: new Set(ids.filter((id) => cards.get(id)?.approval.state === 'approved')) };
+  const syncedAt = headerSyncedAt(header);
+  if (syncedAt) out.syncedAt = syncedAt;
+  return out;
+}
 
 function progressOf(s: BatchSummary, active: boolean): BatchProgress {
   const started = s.published + s.rolledBack > 0 || active;
@@ -326,10 +349,11 @@ export async function batchSummaries(ctx: ReleaseCtx): Promise<BatchSummary[]> {
   // The release-log query and the notebook reads run together; each batch then joins both.
   const [records, notebooks] = await Promise.all([
     ctx.dql(releaseLogQuery({ sinceIso: since })).then((r) => r.records),
-    mapLimit(refs, NOTEBOOK_READ_CONCURRENCY, async (ref): Promise<Section[] | { error: string } | undefined> => {
+    mapLimit(refs, NOTEBOOK_READ_CONCURRENCY, async (ref): Promise<NotebookApprovals | { error: string } | undefined> => {
       if (ref.problem) return undefined;
       try {
-        return contentSections((await ctx.documents.getDocumentFull(ref.notebookId, true)).content);
+        // Reduced here, so the notebook's stored results are garbage before the next read.
+        return await notebookApprovals(contentSections((await ctx.documents.getDocumentFull(ref.notebookId, true)).content));
       } catch (e) {
         return { error: `the batch notebook could not be read: ${errText(e)}` };
       }
@@ -338,36 +362,32 @@ export async function batchSummaries(ctx: ReleaseCtx): Promise<BatchSummary[]> {
   const log = parseReleaseRecords(records);
   const owners = latestOwners(records);
 
-  return Promise.all(refs.map(async (ref, i) => {
+  return refs.map((ref, i) => {
     const entries = log.filter((e) => e.batch === ref.batch).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
     const s: BatchSummary = { ref, alerts: 0, approved: 0, published: 0, rolledBack: 0, waiting: 0, progress: 'problem' };
     const last = entries[entries.length - 1];
     if (last) s.lastActivity = { action: last.action, by: last.operatorName, at: last.at, title: last.title };
     const owner = owners.get(ref.batch);
     if (owner) s.owner = owner;
-    const sections = notebooks[i];
-    if (!sections) return s;
-    if (!Array.isArray(sections)) {
-      s.error = sections.error;
+    const notebook = notebooks[i];
+    if (!notebook) return s;
+    if ('error' in notebook) {
+      s.error = notebook.error;
       return s;
     }
-    const ids = reviewIdsOf(sections);
-    const header = sections.find((x) => typeof x.id === 'string' && x.id.startsWith('hdr-'))?.markdown ?? '';
-    const syncedAt = headerSyncedAt(header);
-    if (syncedAt) s.syncedAt = syncedAt;
-    const cards = await cardsOf(sections, ids);
-    for (const id of ids) {
+    if (notebook.syncedAt) s.syncedAt = notebook.syncedAt;
+    for (const id of notebook.ids) {
       const decisive = [...entries].reverse().find((e) => e.objectId === id && (e.action === 'published' || e.action === 'recorded' || e.action === 'rollback'));
       if (decisive?.action === 'rollback') s.rolledBack++;
       else if (decisive) s.published++;
-      else if (cards.get(id)?.approval.state === 'approved') s.approved++;
+      else if (notebook.approved.has(id)) s.approved++;
       else s.waiting++;
     }
-    s.alerts = ids.length;
+    s.alerts = notebook.ids.length;
     const active = entries.some((e) => (e.action === 'checked' || e.action === 'published') && now - Date.parse(e.at) <= IN_PROGRESS_MS);
     s.progress = progressOf(s, active);
     return s;
-  }));
+  });
 }
 
 /** Record who looks after a batch (free text; empty clears it). Writes one release-log event, nothing else. */

@@ -204,6 +204,25 @@ describe('batchSummaries', () => {
     assert.match(by('batch-13').error ?? '', /403/);
   });
 
+  it('reads at most five notebooks at a time: each carries megabytes of stored results, and a function has 256 MB', async () => {
+    const nums = Array.from({ length: 12 }, (_, i) => String(i + 20));
+    const content: Record<string, Awaited<ReturnType<typeof notebook>>> = {};
+    for (const n of nums) content[`nb-${n}`] = await notebook([`x${n}`], {});
+    const ctx = ctxOf(world({ docs: nums.map((n) => doc(n)), content }));
+    const read = ctx.documents.getDocumentFull.bind(ctx.documents);
+    let inFlight = 0;
+    let most = 0;
+    ctx.documents.getDocumentFull = async (id, admin) => {
+      most = Math.max(most, ++inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return read(id, admin);
+    };
+    const rows = await batchSummaries(ctx);
+    assert.equal(rows.length, 12);
+    assert.equal(most, 5);
+  });
+
   it('no batches, no queries', async () => {
     const w = world({ docs: [] });
     w.dqlError = new Error('should not query');

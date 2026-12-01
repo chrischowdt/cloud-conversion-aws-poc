@@ -3,7 +3,7 @@
   "environmentUrl": "https://nic55601.apps.dynatrace.com/",
   "app": {
     "name": "AWS alert release",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "description": "Release reviewed AWS alert batches to the new AWS integration (temporary).",
     "id": "my.cct.alert.release",
     "scopes": [
