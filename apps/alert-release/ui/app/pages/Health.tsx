@@ -8,6 +8,7 @@ import { Modal } from "@dynatrace/strato-components/overlays";
 import { DataTable, type DataTableColumnDef } from "@dynatrace/strato-components/tables";
 import { ExternalLink, Heading, Paragraph } from "@dynatrace/strato-components/typography";
 
+import { Loading } from "../components/Loading";
 import { api, runSequential, type AlertRow, type HealthRow, type RollbackResult } from "../release-api";
 
 type Row = { alert: AlertRow; health?: HealthRow | { error: string }; rollback?: RollbackResult | { error: string } };
@@ -146,6 +147,7 @@ export const Health = () => {
           <MessageContainer.Description>{stopped}</MessageContainer.Description>
         </MessageContainer>
       )}
+      {loading && <Loading text={rows.length ? "Reading each alert's events and run status…" : "Finding the batch's published alerts…"} />}
       {!loading && !rows.length && !error && <Paragraph>No published alerts in this batch yet.</Paragraph>}
       {rows.length > 0 && <DataTable data={rows} columns={columns} />}
       <Modal

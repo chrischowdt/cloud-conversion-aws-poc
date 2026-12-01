@@ -90,6 +90,69 @@ export function parseReleaseRecords(records: Array<Record<string, unknown>>): Re
   return out;
 }
 
+// ─── batch owners ─────────────────────────────────────────────────────────
+// Who is looking after a batch: free text an operator types on the batch list.
+// A business event of its own type, so parseReleaseRecords and the sheet never
+// see it; the latest one per batch wins, and an empty owner clears it.
+
+export const OWNER_EVENT_TYPE = 'batch-owner';
+const OWNER_MAX = 80;
+
+export interface OwnerEntry {
+  at: string;
+  tenant: string;
+  batch: string;
+  /** Empty clears the owner. */
+  owner: string;
+  operatorId: string;
+  operatorName: string;
+  appVersion: string;
+}
+
+export interface BatchOwner {
+  owner: string;
+  by: string;
+  at: string;
+}
+
+export function toOwnerBizEvent(e: OwnerEntry): Record<string, unknown> {
+  return {
+    'event.provider': RELEASE_PROVIDER,
+    'event.type': OWNER_EVENT_TYPE,
+    timestamp: e.at,
+    'cct.tenant': e.tenant,
+    'cct.batch': e.batch,
+    'cct.owner': e.owner,
+    'cct.operator.id': e.operatorId,
+    'cct.operator.name': e.operatorName,
+    'cct.app_version': e.appVersion,
+  };
+}
+
+/** The latest owner per batch from release-log records; a batch whose latest owner is empty has none. */
+export function latestOwners(records: Array<Record<string, unknown>>): Map<string, BatchOwner> {
+  const latest = new Map<string, BatchOwner>();
+  for (const r of records) {
+    if (r['event.type'] !== OWNER_EVENT_TYPE) continue;
+    const batch = str(r['cct.batch']);
+    const at = str(r['timestamp']) ?? '';
+    if (!batch || !BATCH_RE.test(batch)) continue;
+    const seen = latest.get(batch);
+    if (seen && Date.parse(seen.at) > Date.parse(at)) continue;
+    latest.set(batch, { owner: str(r['cct.owner']) ?? '', by: str(r['cct.operator.name']) ?? '', at });
+  }
+  for (const [batch, o] of latest) if (!o.owner) latest.delete(batch);
+  return latest;
+}
+
+/** An owner as typed, cleaned for the log: one line, no control characters, at most 80 characters. Not a string: undefined. */
+export function ownerText(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  // eslint-disable-next-line no-control-regex
+  const printable = raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+  return printable.replace(/\s+/g, ' ').trim().slice(0, OWNER_MAX);
+}
+
 export interface SheetUpdate {
   asset_id: string;
   status?: 'promoted' | 'rolled-back';

@@ -8,6 +8,7 @@ import { Modal } from "@dynatrace/strato-components/overlays";
 import { DataTable, type DataTableColumnDef } from "@dynatrace/strato-components/tables";
 import { ExternalLink, Heading, Paragraph, Text } from "@dynatrace/strato-components/typography";
 
+import { Loading } from "../components/Loading";
 import { api, runSequential, type AlertRow, type AlertState, type BatchView, type CheckResult, type PublishResult } from "../release-api";
 
 type Outcome<T> = T | { error: string };
@@ -48,13 +49,16 @@ export const Batch = () => {
   const [running, setRunning] = useState<"" | "check" | "publish">("");
   const [stopped, setStopped] = useState("");
   const [confirm, setConfirm] = useState(false);
+  const [loading, setLoading] = useState(false);
 
   const load = useCallback(() => {
     setError("");
+    setLoading(true);
     api
       .loadBatch(batch)
       .then((v) => ("error" in v ? setError(v.error) : setView(v)))
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setLoading(false));
   }, [batch]);
   useEffect(load, [load]);
 
@@ -127,11 +131,12 @@ export const Batch = () => {
         <Flex gap={8}>
           <Button onClick={() => navigate("/")}>All batches</Button>
           <Button onClick={() => navigate(`/batch/${batch}/health`)}>Health</Button>
-          <Button onClick={load} disabled={!!running}>
+          <Button onClick={load} disabled={!!running || loading}>
             Refresh
           </Button>
         </Flex>
       </Flex>
+      {loading && <Loading text={view ? "Refreshing each alert's state…" : "Loading the batch: its review cards, each live alert and the audit log…"} />}
       {view && (
         <Paragraph>
           {alerts.length} alerts · approvals as of {view.syncedAt ?? "never synced"} ·{" "}

@@ -66,6 +66,8 @@ export async function loadContext(): Promise<ReleaseCtx> {
         // One past the cap is enough to know a split is too big for Davis.
         maxResultRecords: DAVIS_SERIES_CAP + 1,
         fetchTimeoutSeconds: 90,
+        // The server answers as soon as the query is done (up to 10 s) instead of after the first 1 s poll wait.
+        requestTimeoutMilliseconds: 10_000,
       });
     },
     ingest: (events) => bizevents.ingest(events),

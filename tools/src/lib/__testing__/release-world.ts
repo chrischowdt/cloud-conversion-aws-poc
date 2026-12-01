@@ -5,7 +5,7 @@
 import type { ReleaseCtx } from '../alert-release.ts';
 import { planCardSync, queryHash } from '../approval-sync.ts';
 import { buildDetectorNotebook, type DetectorReviewItem } from '../detector-notebook.ts';
-import { toBizEvent, type ReleaseEntry } from '../release-log.ts';
+import { toBizEvent, toOwnerBizEvent, type OwnerEntry, type ReleaseEntry } from '../release-log.ts';
 import { DEFAULT_THRESHOLDS } from '../health-flags.ts';
 import { SettingsApiError } from '../../dynatrace/settings.ts';
 import type { DqlResult } from '../../dynatrace/dql.ts';
@@ -81,6 +81,10 @@ export interface World {
   live: Map<string, { value: Record<string, unknown>; updateToken?: string; schemaVersion?: string }>;
   audit: Array<Record<string, unknown>>;
   log: ReleaseEntry[];
+  /** Batch-owner entries of the release log. */
+  owners?: OwnerEntry[];
+  /** Reading this notebook throws the returned error. */
+  docError?: (id: string) => unknown;
   /** Rows a query run returns (timeseries runs, health queries). */
   rows?: (q: string, windowMs?: number) => Record<string, unknown>[];
   puts: Array<{ id: string; body: { value: Record<string, unknown>; updateToken?: string }; validateOnly: boolean }>;
@@ -158,6 +162,8 @@ export function ctxOf(w: World, operator = { id: 'op-1', name: 'Sam Operator' },
     documents: {
       listAllDocuments: async () => w.docs as never,
       getDocumentFull: async (id: string) => {
+        const err = w.docError?.(id);
+        if (err) throw err;
         const d = w.docs.find((x) => x.id === id)!;
         return { metadata: { ...d, version: 1 }, content: structuredClone(w.content[id]), contentRaw: '' } as never;
       },
@@ -166,7 +172,7 @@ export function ctxOf(w: World, operator = { id: 'op-1', name: 'Sam Operator' },
       if (w.dqlHang) return new Promise(() => {});
       if (w.dqlError) throw w.dqlError;
       if (query.startsWith('fetch dt.system.events') && query.includes('AUDIT_EVENT')) return { records: w.audit };
-      if (query.startsWith('fetch bizevents')) return { records: w.log.map(toBizEvent) };
+      if (query.startsWith('fetch bizevents')) return { records: [...w.log.map(toBizEvent), ...(w.owners ?? []).map(toOwnerBizEvent)] };
       return { records: (w.rows ?? (() => [{ 'dt.smartscape_source.id': 'X', v: [1] }]))(query, windowMs) };
     },
     ingest: async (events) => {

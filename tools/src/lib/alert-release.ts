@@ -20,7 +20,17 @@ import { isEffectivelyEmpty, parseReviewQuery } from './detector-notebook-read.t
 import { detectorQuery } from './detector-value.ts';
 import { errText, runPublishGates, type GateOutcome } from './detector-gates.ts';
 import { signPlan, verifyPlan, type SignedPlan } from './plan-signing.ts';
-import { parseReleaseRecords, releaseLogQuery, toBizEvent, type ReleaseAction, type ReleaseEntry } from './release-log.ts';
+import {
+  latestOwners,
+  ownerText,
+  parseReleaseRecords,
+  releaseLogQuery,
+  toBizEvent,
+  toOwnerBizEvent,
+  type BatchOwner,
+  type ReleaseAction,
+  type ReleaseEntry,
+} from './release-log.ts';
 import type { NoiseThresholds } from './health-flags.ts';
 import type { DqlResult } from '../dynatrace/dql.ts';
 import type { DocumentClient } from '../dynatrace/document.ts';
@@ -77,8 +87,13 @@ export interface BatchView {
 
 type Section = { id?: string; type?: string; markdown?: string; state?: { input?: { value?: string } } };
 
+/** The alert in the Settings app, through its open_settings intent (the form the Settings app itself links with). */
 export function settingsUrl(baseUrl: string, objectId: string): string {
-  return `${baseUrl}/ui/apps/dynatrace.settings/settings/builtin:davis.anomaly-detectors?objectId=${encodeURIComponent(objectId)}`;
+  const intent = {
+    'settings.itemId': 'all-alerts',
+    'settings.initParams': { 'dt.settings.object_id': objectId, 'dt.settings.schema_id': 'builtin:davis.anomaly-detectors' },
+  };
+  return `${baseUrl}/ui/intent/dynatrace.settings/open_settings#${encodeURIComponent(JSON.stringify(intent))}`;
 }
 
 export function cardUrl(baseUrl: string, notebookId: string, objectId: string): string {
@@ -195,17 +210,22 @@ export async function loadBatch(batch: string, ctx: ReleaseCtx): Promise<BatchVi
   const header = sections.find((s) => typeof s.id === 'string' && s.id.startsWith('hdr-'))?.markdown ?? '';
   if (!ids.length) return { ref, syncedAt: headerSyncedAt(header), alerts: [] };
 
-  const cards = await cardsOf(sections, ids);
-  const lives = await mapLimit(ids, LIVE_READ_CONCURRENCY, async (id) => {
-    try {
-      return (await ctx.settings.getObject(id)).value ?? {};
-    } catch (e) {
-      if (e instanceof SettingsApiError && e.status === 404) return undefined;
-      throw e;
-    }
-  });
-  const audit = parseAuditRecords((await ctx.dql(auditEventsQuery(ids, ref.createdTime))).records);
-  const log = parseReleaseRecords((await ctx.dql(releaseLogQuery({ sinceIso: ref.createdTime, batch }))).records);
+  // The live reads and both log queries don't depend on each other: run them together.
+  const [cards, lives, auditResult, logResult] = await Promise.all([
+    cardsOf(sections, ids),
+    mapLimit(ids, LIVE_READ_CONCURRENCY, async (id) => {
+      try {
+        return (await ctx.settings.getObject(id)).value ?? {};
+      } catch (e) {
+        if (e instanceof SettingsApiError && e.status === 404) return undefined;
+        throw e;
+      }
+    }),
+    ctx.dql(auditEventsQuery(ids, ref.createdTime)),
+    ctx.dql(releaseLogQuery({ sinceIso: ref.createdTime, batch })),
+  ]);
+  const audit = parseAuditRecords(auditResult.records);
+  const log = parseReleaseRecords(logResult.records);
 
   const alerts: AlertRow[] = [];
   for (const [i, id] of ids.entries()) {
@@ -257,6 +277,109 @@ export async function loadBatch(batch: string, ctx: ReleaseCtx): Promise<BatchVi
   const view: BatchView = { ref, syncedAt: headerSyncedAt(header), alerts };
   if (recentOther) view.inProgressBy = { name: recentOther.operatorName, since: recentOther.at };
   return view;
+}
+
+// ─── the batch list ───────────────────────────────────────────────────────
+
+export type BatchProgress = 'problem' | 'waiting-for-approval' | 'not-started' | 'in-progress' | 'released';
+
+export interface BatchSummary {
+  ref: BatchRef;
+  alerts: number;
+  /** Approved by the sync, and not yet published or rolled back. */
+  approved: number;
+  published: number;
+  rolledBack: number;
+  /** Neither approved nor published. */
+  waiting: number;
+  syncedAt?: string;
+  progress: BatchProgress;
+  lastActivity?: { action: ReleaseAction; by: string; at: string; title: string };
+  owner?: BatchOwner;
+  /** Why the batch notebook could not be read. */
+  error?: string;
+}
+
+const NOTEBOOK_READ_CONCURRENCY = 10;
+const BATCH_RE = /^batch-\d+$/;
+
+function progressOf(s: BatchSummary, active: boolean): BatchProgress {
+  const started = s.published + s.rolledBack > 0 || active;
+  if (s.approved > 0) return started ? 'in-progress' : 'not-started';
+  return s.published > 0 ? 'released' : 'waiting-for-approval';
+}
+
+/**
+ * Every batch's progress for the batch list: one read of each notebook (the
+ * approvals) and one release-log query for all of them. Published here means
+ * the release log's latest publish of the alert. The batch page also reads each
+ * alert live (owner changes, an alert published outside the app), so its
+ * states can differ from these counts.
+ */
+export async function batchSummaries(ctx: ReleaseCtx): Promise<BatchSummary[]> {
+  const refs = await listBatches(ctx);
+  if (!refs.length) return [];
+  const times = refs.map((r) => Date.parse(r.createdTime)).filter((t) => !Number.isNaN(t));
+  const since = new Date(times.length ? Math.min(...times) : ctx.now().getTime() - 90 * 86_400_000).toISOString();
+  const now = ctx.now().getTime();
+
+  // The release-log query and the notebook reads run together; each batch then joins both.
+  const [records, notebooks] = await Promise.all([
+    ctx.dql(releaseLogQuery({ sinceIso: since })).then((r) => r.records),
+    mapLimit(refs, NOTEBOOK_READ_CONCURRENCY, async (ref): Promise<Section[] | { error: string } | undefined> => {
+      if (ref.problem) return undefined;
+      try {
+        return contentSections((await ctx.documents.getDocumentFull(ref.notebookId, true)).content);
+      } catch (e) {
+        return { error: `the batch notebook could not be read: ${errText(e)}` };
+      }
+    }),
+  ]);
+  const log = parseReleaseRecords(records);
+  const owners = latestOwners(records);
+
+  return Promise.all(refs.map(async (ref, i) => {
+    const entries = log.filter((e) => e.batch === ref.batch).sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    const s: BatchSummary = { ref, alerts: 0, approved: 0, published: 0, rolledBack: 0, waiting: 0, progress: 'problem' };
+    const last = entries[entries.length - 1];
+    if (last) s.lastActivity = { action: last.action, by: last.operatorName, at: last.at, title: last.title };
+    const owner = owners.get(ref.batch);
+    if (owner) s.owner = owner;
+    const sections = notebooks[i];
+    if (!sections) return s;
+    if (!Array.isArray(sections)) {
+      s.error = sections.error;
+      return s;
+    }
+    const ids = reviewIdsOf(sections);
+    const header = sections.find((x) => typeof x.id === 'string' && x.id.startsWith('hdr-'))?.markdown ?? '';
+    const syncedAt = headerSyncedAt(header);
+    if (syncedAt) s.syncedAt = syncedAt;
+    const cards = await cardsOf(sections, ids);
+    for (const id of ids) {
+      const decisive = [...entries].reverse().find((e) => e.objectId === id && (e.action === 'published' || e.action === 'recorded' || e.action === 'rollback'));
+      if (decisive?.action === 'rollback') s.rolledBack++;
+      else if (decisive) s.published++;
+      else if (cards.get(id)?.approval.state === 'approved') s.approved++;
+      else s.waiting++;
+    }
+    s.alerts = ids.length;
+    const active = entries.some((e) => (e.action === 'checked' || e.action === 'published') && now - Date.parse(e.at) <= IN_PROGRESS_MS);
+    s.progress = progressOf(s, active);
+    return s;
+  }));
+}
+
+/** Record who looks after a batch (free text; empty clears it). Writes one release-log event, nothing else. */
+export async function setBatchOwner(batch: string, owner: string, ctx: ReleaseCtx): Promise<{ owner?: BatchOwner }> {
+  if (typeof batch !== 'string' || !BATCH_RE.test(batch)) throw new Error(`"${String(batch)}" is not a batch name`);
+  const text = ownerText(owner);
+  if (text === undefined) throw new Error('the owner must be text');
+  const at = ctx.now().toISOString();
+  await ctx.ingest([
+    toOwnerBizEvent({ at, tenant: ctx.tenant, batch, owner: text, operatorId: ctx.operator.id, operatorName: ctx.operator.name, appVersion: ctx.appVersion }),
+  ]);
+  return text ? { owner: { owner: text, by: ctx.operator.name, at } } : {};
 }
 
 // ─── check and publish one alert ──────────────────────────────────────────

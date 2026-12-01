@@ -11,7 +11,7 @@ Nothing to install.
 
 ## Release a batch
 
-1. Open the app. The first page lists every batch.
+1. Open the app. The first page lists every batch with its progress, from **Waiting for approval** through **Ready to release** and **In progress** to **Released**. It also shows how many alerts are published, approved but not yet out, rolled back and not approved, and the last thing someone did on the batch. Type your name or team under **Owner** and press Enter, so others can see who is looking after a batch.
 2. Open a batch. Each row is one alert, with its **state**, the reason when it can't go out, and links to its review card and to the alert itself.
 3. Tick the alerts marked **Ready** that you want to release (often all of them).
 4. Select **Check selected**. The app runs every check on each alert, one at a time, and fills the **Check** column:

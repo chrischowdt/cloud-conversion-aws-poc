@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { listBatches, loadBatch } from './alert-release.ts';
+import { batchSummaries, listBatches, loadBatch, setBatchOwner, settingsUrl } from './alert-release.ts';
 import {
   APP,
   APPROVED,
@@ -9,6 +9,7 @@ import {
   CLASSIC,
   CREATED,
   NB,
+  NOW,
   OWNER,
   OWNER_Q,
   auditRow,
@@ -131,5 +132,106 @@ describe('loadBatch states', () => {
     assert.equal(mine.inProgressBy, undefined);
     w.log[w.log.length - 1]!.at = '2026-11-24T11:00:00Z';
     assert.equal((await loadBatch('batch-07', ctxOf(w))).inProgressBy, undefined);
+  });
+});
+
+describe('settingsUrl', () => {
+  it('opens the alert in the Settings app through its open_settings intent', () => {
+    const id = 'vu9U3hXa3q0AAAABAB9idWlsdGluOmRhdmlzLmFub21hbHktZGV0ZWN0b3JzAAZ0ZW5hbnQABnRlbmFudAAkMjIzYmVkOWMtZTc5YS0zNjMyLTg3MDYtYjU2OTQ0NjljMTIyvu9U3hXa3q0';
+    assert.equal(
+      settingsUrl(BASE, id),
+      `${BASE}/ui/intent/dynatrace.settings/open_settings#%7B%22settings.itemId%22%3A%22all-alerts%22%2C%22settings.initParams%22%3A%7B%22dt.settings.object_id%22%3A%22${id}%22%2C%22dt.settings.schema_id%22%3A%22builtin%3Adavis.anomaly-detectors%22%7D%7D`,
+    );
+  });
+});
+
+describe('batchSummaries', () => {
+  const ready = { decision: 'Ready To Publish' };
+  const doc = (n: string, id = `nb-${n}`) => ({ id, name: `[MIGRATION REVIEW] AWS alerts — batch-${n}`, modificationInfo: { createdTime: CREATED } });
+  const minutesAgo = (m: number) => new Date(NOW.getTime() - m * 60_000).toISOString();
+
+  async function setup() {
+    const w = world({
+      docs: [doc('07'), doc('08'), doc('09'), doc('10'), doc('11', 'nb-11a'), doc('11', 'nb-11b'), doc('12'), doc('13')],
+      content: {
+        'nb-07': await notebook(['a1', 'a2', 'a3', 'a4', 'a5'], { a1: ready, a2: ready, a4: ready, a5: ready }),
+        'nb-08': await notebook(['b1', 'b2'], { b1: ready, b2: ready }),
+        'nb-09': await notebook(['c1'], {}),
+        'nb-10': await notebook(['d1', 'd2'], { d1: ready }),
+        'nb-12': await notebook(['e1'], { e1: ready }),
+      },
+      docError: (id) => (id === 'nb-13' ? new Error('Document API 403') : undefined),
+    });
+    w.log = [
+      entry('published', '2026-11-25T10:00:00Z', 'a1'),
+      entry('published', '2026-11-25T10:00:00Z', 'a4'),
+      entry('rollback', '2026-11-26T10:00:00Z', 'a4'),
+      entry('recorded', '2026-11-26T11:00:00Z', 'a5', { operatorName: 'Ana Lima' }),
+      entry('checked', minutesAgo(120), 'b1', { batch: 'batch-08' }),
+      entry('published', '2026-11-25T10:00:00Z', 'd1', { batch: 'batch-10' }),
+      entry('checked', minutesAgo(10), 'e1', { batch: 'batch-12' }),
+    ];
+    w.owners = [
+      { at: '2026-11-30T09:00:00Z', tenant: 'nic55601', batch: 'batch-08', owner: 'NOC east', operatorId: 'op-1', operatorName: 'Sam Operator', appVersion: '0.1.1' },
+    ];
+    return w;
+  }
+
+  it('counts each batch from its cards and the release log, and says how far it got', async () => {
+    const rows = await batchSummaries(ctxOf(await setup()));
+    const view = Object.fromEntries(
+      rows.map((r) => [r.ref.batch, [r.progress, r.alerts, r.approved, r.published, r.rolledBack, r.waiting]]),
+    );
+    assert.deepEqual(view, {
+      'batch-07': ['in-progress', 5, 1, 2, 1, 1],
+      'batch-08': ['not-started', 2, 2, 0, 0, 0],
+      'batch-09': ['waiting-for-approval', 1, 0, 0, 0, 1],
+      'batch-10': ['released', 2, 0, 1, 0, 1],
+      'batch-11': ['problem', 0, 0, 0, 0, 0],
+      'batch-12': ['in-progress', 1, 1, 0, 0, 0],
+      'batch-13': ['problem', 0, 0, 0, 0, 0],
+    });
+  });
+
+  it('carries the last activity, the owner, and why a batch is a problem', async () => {
+    const rows = await batchSummaries(ctxOf(await setup()));
+    const by = (b: string) => rows.find((r) => r.ref.batch === b)!;
+    assert.deepEqual(by('batch-07').lastActivity, { action: 'recorded', by: 'Ana Lima', at: '2026-11-26T11:00:00Z', title: 't' });
+    assert.equal(by('batch-08').lastActivity?.action, 'checked');
+    assert.deepEqual(by('batch-08').owner, { owner: 'NOC east', by: 'Sam Operator', at: '2026-11-30T09:00:00Z' });
+    assert.equal(by('batch-07').owner, undefined);
+    assert.match(by('batch-11').ref.problem ?? '', /two notebooks/);
+    assert.match(by('batch-13').error ?? '', /403/);
+  });
+
+  it('no batches, no queries', async () => {
+    const w = world({ docs: [] });
+    w.dqlError = new Error('should not query');
+    assert.deepEqual(await batchSummaries(ctxOf(w)), []);
+  });
+});
+
+describe('setBatchOwner', () => {
+  it('logs the owner as the operator and returns it', async () => {
+    const w = world();
+    const r = await setBatchOwner('batch-07', '  NOC   east ', ctxOf(w));
+    assert.deepEqual(r, { owner: { owner: 'NOC east', by: 'Sam Operator', at: NOW.toISOString() } });
+    assert.equal(w.ingested.length, 1);
+    assert.equal(w.ingested[0]!['event.type'], 'batch-owner');
+    assert.equal(w.ingested[0]!['cct.owner'], 'NOC east');
+    assert.equal(w.ingested[0]!['cct.operator.id'], 'op-1');
+  });
+
+  it('an empty owner clears it', async () => {
+    const w = world();
+    assert.deepEqual(await setBatchOwner('batch-07', '', ctxOf(w)), {});
+    assert.equal(w.ingested[0]!['cct.owner'], '');
+  });
+
+  it('refuses a bad batch or owner, and writes nothing', async () => {
+    const w = world();
+    await assert.rejects(setBatchOwner('batch-07"', 'x', ctxOf(w)), /batch/);
+    await assert.rejects(setBatchOwner('batch-07', 42 as unknown as string, ctxOf(w)), /owner/);
+    assert.equal(w.ingested.length, 0);
   });
 });
