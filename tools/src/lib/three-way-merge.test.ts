@@ -99,6 +99,15 @@ describe('threeWayMerge — conflict policy splits by ownership', () => {
     assert.equal(report.conflicts.length, 0);
   });
 
+  it('the same change on both sides is not a conflict (the app upgrading the format on save)', () => {
+    const base = { variables: [{ key: 'env', version: 2 }], tiles: { '1': { query: 'classic' } } };
+    const ours = { variables: [{ key: 'env', version: 3, name: 'env' }], tiles: { '1': { query: 'migrated' } } };
+    const theirs = { variables: [{ key: 'env', version: 3, name: 'env' }], tiles: { '1': { query: 'classic' } } };
+    const { merged, report } = threeWayMerge(base, ours, theirs);
+    assert.deepEqual(merged, ours);
+    assert.deepEqual(report.conflicts, []);
+  });
+
   it('resolves each side independently in one tile', () => {
     const base = { tiles: { '1': { query: 'classic', visualizationSettings: { chartSettings: { c: 1 } } } } };
     const ours = { tiles: { '1': { query: 'migrated', visualizationSettings: { chartSettings: { c: 2 } } } } };

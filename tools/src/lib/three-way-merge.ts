@@ -66,6 +66,11 @@ function walk(base: unknown, ours: unknown, theirs: unknown, path: string, r: Me
   const oursChanged = J(ours) !== J(base);
   if (!theirsChanged) return ours;                       // owner didn't touch it
   if (!oursChanged) { r.ownerChangesTaken.push(path); return theirs; }
+  // Both made the SAME change: not a conflict. The dashboard app upgrades the
+  // format on save (variables v2 → v3 with a `name`), so an original and its
+  // copy both re-saved since staging differ from the base identically; calling
+  // that a conflict held 18 of 43 drifted Prod dashboards on 2026-12-01.
+  if (J(ours) === J(theirs)) return ours;
 
   if (Array.isArray(base) && Array.isArray(ours) && Array.isArray(theirs)) {
     const keyed = [base, ours, theirs].every((a) => a.every((e) => idOf(e) !== undefined));

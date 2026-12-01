@@ -299,11 +299,13 @@ COMMANDS
   migrate-merge-drift
                     Reconcile reviewed copies whose ORIGINAL was edited during
                     review, so promote can cut over WITHOUT --force. Merges
-                    (staged original, reviewed copy, live original): owner-only
-                    changes are adopted, migration-only changes kept, and
-                    conflicts keep the migration side but are always reported.
-                    Re-bases based_on_version so the drift guard passes honestly.
-                    Flags: --apply, --ids, --tracker.
+                    (staged original, the LIVE review copy, live original) and
+                    writes the result into the review copy (what promote
+                    publishes): owner-only changes are adopted, migration-only
+                    changes kept; a row where both changed the same query is
+                    held and listed, nothing written. Re-bases based_on_version
+                    and the download so the drift guard passes honestly.
+                    Dashboards only. Flags: --apply, --ids, --tracker.
   migrate-verify    Confirm a cutover landed (live version advanced). Marks
                     verified. Needs the admin token. Flags: --ids, --limit.
   migrate-rollback  Re-apply the pre-cutover snapshot (admin write) to revert a
