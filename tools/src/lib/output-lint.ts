@@ -36,8 +36,9 @@ export function liveQuery(q: string): string {
       .join('\n')
       // Also drop /* … */ blocks: reviewers park an old version of a query in
       // one, and flagging code the engine never runs trains people to ignore
-      // the lint.
-      .replace(/\/\*[\s\S]*?\*\//g, '')
+      // the lint. An unclosed /* runs to the end: DQL accepts it (ARL Volare
+      // tile 23 on Prod runs with one and returns classic's 158 rows).
+      .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, '')
   );
 }
 
@@ -292,12 +293,19 @@ export function lintQuery(query: string, location = ''): LintFinding[] {
   return out;
 }
 
-/** Walk an asset's content and lint every DQL string in it. */
+/**
+ * Walk an asset's content and lint every DQL string in it. A notebook
+ * section's `state.result` is skipped: it stores the output of a past run,
+ * including the query that ran then (`result.input`, `result.value.metadata`),
+ * which the engine never runs again. Counting it held two Prod notebooks
+ * whose live queries were already fixed (Main P, dql alerts tests, 2026-12-01).
+ */
 export function lintAsset(content: unknown): LintFinding[] {
   const out: LintFinding[] = [];
   const walk = (x: any, path: string) => {
     if (!x || typeof x !== 'object') return;
     for (const [k, v] of Object.entries(x)) {
+      if (k === 'result' && /(^|\/)state$/.test(path)) continue;
       if ((k === 'query' || k === 'value') && typeof v === 'string' && v.trim()) {
         out.push(...lintQuery(v, path || k));
       } else if (v && typeof v === 'object') {

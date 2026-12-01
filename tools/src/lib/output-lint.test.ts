@@ -137,6 +137,19 @@ describe('output-lint — mechanics', () => {
     assert.match(f[0]!.location, /7/);
   });
 
+  it("skips a notebook section's stored result: it records the query of a past run, which never runs again", () => {
+    const bad = 'filter getNodeField(dt.smartscape.service, "tags:aws")[a] == "b"';
+    const notebook = {
+      sections: [
+        { state: { input: { value: 'timeseries v=avg(m)' }, result: { input: { value: bad }, value: { metadata: { grail: { query: bad } } } } } },
+        { state: { input: { value: bad } } },
+      ],
+    };
+    const f = lintAsset(notebook);
+    assert.equal(f.length, 1);
+    assert.match(f[0]!.location, /^sections\/1\/state\/input/);
+  });
+
   it('separates blocking from advisory in the summary', () => {
     const f = lintAsset({
       a: { query: 'filter getNodeField(dt.smartscape.service, "tags:aws")[a] == "b"' },
@@ -145,6 +158,14 @@ describe('output-lint — mechanics', () => {
     const s = summarize(f);
     assert.equal(s.blocking, 1);
     assert.equal(s.advisory, 1);
+  });
+});
+
+describe('output-lint — an unclosed block comment', () => {
+  it('runs to the end of the query, so nothing after /* is linted', () => {
+    const q = 'timeseries v=avg(m)\n| fields v\n/*| fieldsAdd tags = getNodeField(x, "tags:aws")\n| filter contains(toString(tags), "ApplicationCI:arl")';
+    assert.deepEqual(lintQuery(q), []);
+    assert.equal(liveQuery(q).trim(), 'timeseries v=avg(m)\n| fields v');
   });
 });
 

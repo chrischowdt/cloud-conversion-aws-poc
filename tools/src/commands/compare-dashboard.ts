@@ -147,7 +147,7 @@ function collectQueries(node: unknown, out: QueryRef[], path: string, includeVar
  * or `--account-id <id>` (which is shorthand for several common account-ID
  * variables) so we can run comparisons against specific parallel accounts.
  */
-function substituteVariables(q: string, injectedVars: Map<string, string[]> = new Map()): string {
+export function substituteVariables(q: string, injectedVars: Map<string, string[]> = new Map()): string {
   // Pass 1: `in(x, $Foo)` → either array(...) with injected values, or `true`.
   let out = q.replace(/\bin\(\s*([^,()]+?)\s*,\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\)/g, (_, lhs: string, name: string) => {
     const vals = injectedVars.get(name);
@@ -230,7 +230,7 @@ function resolveRelativeToken(tok: string | undefined): string | undefined {
   return t;
 }
 
-async function runOne(client: DqlClient, q: string, from?: string, to?: string): Promise<RunOutcome> {
+export async function runOne(client: DqlClient, q: string, from?: string, to?: string): Promise<RunOutcome> {
   try {
     const result = await client.query({
       query: q,
@@ -247,7 +247,7 @@ async function runOne(client: DqlClient, q: string, from?: string, to?: string):
   }
 }
 
-function comparePair(a: RunOutcome, b: RunOutcome): { parity: ComparisonRow['parity']; notes: string[] } {
+export function comparePair(a: RunOutcome, b: RunOutcome): { parity: ComparisonRow['parity']; notes: string[] } {
   const notes: string[] = [];
   if (a.status === 'error' && b.status === 'error') return { parity: 'both-error', notes: [`both errored`] };
   if (a.status === 'error' && b.status === 'ok') {
