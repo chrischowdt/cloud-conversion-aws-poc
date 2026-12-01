@@ -4,7 +4,7 @@
   "app": {
     "name": "AWS alert release",
     "version": "0.1.0",
-    "description": "Release reviewed AWS alert batches (migration to the new AWS integration). Temporary: uninstalled when the migration ends.",
+    "description": "Release reviewed AWS alert batches to the new AWS integration (temporary).",
     "id": "my.cct.alert.release",
     "scopes": [
       { "name": "app-settings:objects:read", "comment": "Read the connection setting (token, signing secret, thresholds)" }

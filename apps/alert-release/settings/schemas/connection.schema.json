@@ -6,7 +6,8 @@
   "summaryPattern": "Release connection",
   "displayName": "Release connection",
   "description": "The service user's platform token and settings the release app's server functions use. Operators need read access to this object; they only ever see the secrets masked.",
-  "multiObject": false,
+  "multiObject": true,
+  "maxObjects": 1,
   "ordered": false,
   "ownerBasedAccessControl": true,
   "properties": {
