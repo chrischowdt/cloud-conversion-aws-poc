@@ -333,10 +333,15 @@ export async function upsertRows(
     header = initHeader(ws, sheetName);
   } else {
     header = headerIndex(ws);
-    // Add any tool columns missing from an existing sheet (schema evolution).
+    // Add any tool columns missing from an existing sheet (schema evolution),
+    // AFTER the last used column. Not at header.size + 1: a header cell someone
+    // cleared in Excel shrinks the map, and that position is then an existing
+    // column. On Prod (2026-12-01) it was `notes`: the header was replaced and the
+    // publish run wrote 182 pre-promote versions over the reviewers' notes.
+    let next = Math.max(ws.columnCount, ws.getRow(1).cellCount, ...header.values()) + 1;
     for (const c of columnsFor(sheetName)) {
       if (!header.has(c.header)) {
-        const col = header.size + 1;
+        const col = next++;
         ws.getRow(1).getCell(col).value = c.header;
         ws.getColumn(col).width = c.width;
         header.set(c.header, col);

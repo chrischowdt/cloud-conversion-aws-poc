@@ -458,3 +458,39 @@ describe('alerts-only columns: review_batch and publish_override', () => {
     assert.match(text, /publish_override/);
   });
 });
+
+describe('a header cell someone cleared in Excel', () => {
+  // Prod 2026-12-01: the `pre_promote_version` header (column 21) was blank. Adding the "missing"
+  // column at header.size + 1 landed on column 29, the reviewers' `notes`, and the publish run then
+  // wrote 182 pre-promote versions over their notes. The next write flipped the header back.
+  const headerOf = (ws: ExcelJS.Worksheet): string[] =>
+    (ws.getRow(1).values as ExcelJS.CellValue[]).slice(1).map((v) => cellStr(v));
+
+  it('re-adds the missing column after the last one, never on top of notes', async () => {
+    const p = join(dir, 'blank-header.xlsx');
+    await upsertRows(p, [row('a')]);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(p);
+    const ws = wb.getWorksheet(MIGRATION_SHEET)!;
+    const hdr = headerOf(ws);
+    ws.getCell(2, hdr.indexOf('notes') + 1).value = 'reviewer wrote this';
+    ws.getCell(1, hdr.indexOf('pre_promote_version') + 1).value = null;
+    await wb.xlsx.writeFile(p);
+
+    await upsertRows(p, [row('a', { status: 'promoted', pre_promote_version: 12 })]);
+    let rec = (await readRows(p)).get('a')!;
+    assert.equal(rec['notes'], 'reviewer wrote this', 'the reviewer note survives');
+    assert.equal(String(rec['pre_promote_version']), '12');
+
+    await upsertRows(p, [row('a', { status: 'promoted' })]);
+    rec = (await readRows(p)).get('a')!;
+    assert.equal(rec['notes'], 'reviewer wrote this', 'and survives the next write too');
+    assert.equal(String(rec['pre_promote_version']), '12');
+
+    const after = new ExcelJS.Workbook();
+    await after.xlsx.readFile(p);
+    const names = headerOf(after.getWorksheet(MIGRATION_SHEET)!).filter(Boolean);
+    assert.equal(new Set(names).size, names.length, 'no header duplicated');
+    assert.ok(names.includes('notes'));
+  });
+});
