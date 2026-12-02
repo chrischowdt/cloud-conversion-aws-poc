@@ -6,7 +6,7 @@ import { readdir } from 'node:fs/promises';
 import { rm, mkdtemp } from 'node:fs/promises';
 
 import ExcelJS from 'exceljs';
-import { ALERTS_SHEET, MIGRATION_SHEET, TOOL_COLUMNS, HUMAN_COLUMNS, sheetForAssetType, upsertRows, readDecisions, cellStr, isReadyToPublish, isPublished, PUBLISHED, pruneRowsNotInScope, pruneReviewCopyRows, readRows, type TrackerRow, snapshotTracker } from './tracker-xlsx.ts';
+import { ALERTS_SHEET, MIGRATION_SHEET, TOOL_COLUMNS, HUMAN_COLUMNS, sheetForAssetType, upsertRows, readDecisions, cellStr, isReadyToPublish, isPublished, PUBLISHED, pruneRowsNotInScope, pruneReviewCopyRows, readRows, type TrackerRow, snapshotTracker, dailySnapshot } from './tracker-xlsx.ts';
 
 let dir: string;
 let path: string;
@@ -492,5 +492,47 @@ describe('a header cell someone cleared in Excel', () => {
     const names = headerOf(after.getWorksheet(MIGRATION_SHEET)!).filter(Boolean);
     assert.equal(new Set(names).size, names.length, 'no header duplicated');
     assert.ok(names.includes('notes'));
+  });
+});
+
+describe('daily snapshot (never rotates)', () => {
+  // The rolling autobackups keep 5, all next to the tracker in OneDrive; on 2026-12-01 they had all
+  // rotated past the damage before anyone noticed. One copy per day, outside OneDrive, never pruned.
+  it('keeps the first copy of each day, grouped by the tracker folder, and never deletes one', async () => {
+    const { mkdirSync, writeFileSync, readFileSync, readdirSync } = await import('node:fs');
+    const folder = join(dir, 'daily-src', 'Team Folder');
+    mkdirSync(folder, { recursive: true });
+    const src = join(folder, 'tracker-x.xlsx');
+    const snaps = join(dir, 'daily-snaps');
+
+    writeFileSync(src, 'start of day 1');
+    const first = dailySnapshot(src, { dir: snaps, now: new Date(2026, 11, 1, 9, 0) });
+    assert.equal(first, join(snaps, 'Team Folder', 'tracker-x.2026-12-01.xlsx'));
+    assert.equal(readFileSync(first!, 'utf8'), 'start of day 1');
+
+    writeFileSync(src, 'later on day 1');
+    assert.equal(dailySnapshot(src, { dir: snaps, now: new Date(2026, 11, 1, 17, 0) }), undefined);
+    assert.equal(readFileSync(first!, 'utf8'), 'start of day 1', 'the first copy of the day is kept');
+
+    for (let d = 2; d <= 12; d++) dailySnapshot(src, { dir: snaps, now: new Date(2026, 11, d, 9, 0) });
+    const kept = readdirSync(join(snaps, 'Team Folder'));
+    assert.equal(kept.length, 12, 'one per day, none pruned');
+    assert.ok(kept.includes('tracker-x.2026-12-01.xlsx'));
+  });
+
+  it('takes none of a tracker in the temp folder (test scratch files)', async () => {
+    const { existsSync } = await import('node:fs');
+    const snaps = join(dir, 'daily-snaps-tmp');
+    const prev = process.env['DT_TRACKER_SNAPSHOT_DIR'];
+    process.env['DT_TRACKER_SNAPSHOT_DIR'] = snaps;
+    try {
+      const p = join(dir, 'scratch.xlsx');
+      await upsertRows(p, [row('a')]);
+      await upsertRows(p, [row('a', { status: 'staged' })]);
+      assert.equal(existsSync(snaps), false);
+    } finally {
+      if (prev === undefined) delete process.env['DT_TRACKER_SNAPSHOT_DIR'];
+      else process.env['DT_TRACKER_SNAPSHOT_DIR'] = prev;
+    }
   });
 });

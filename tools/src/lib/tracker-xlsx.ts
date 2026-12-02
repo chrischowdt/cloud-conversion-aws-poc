@@ -18,9 +18,12 @@
  * Node-only (exceljs + fs) — not part of the App-portable core.
  */
 
-import { existsSync, copyFileSync, readdirSync, unlinkSync, statSync } from 'node:fs';
-import { dirname, basename, join as joinPath } from 'node:path';
+import { existsSync, copyFileSync, readdirSync, unlinkSync, statSync, mkdirSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, basename, join as joinPath, resolve as resolvePath, sep } from 'node:path';
 import ExcelJS from 'exceljs';
+
+import { OUT_DIR } from './paths.ts';
 
 export type AssetType = 'dashboard' | 'notebook';
 
@@ -191,6 +194,7 @@ const backedUpThisRun = new Set<string>();
 export function snapshotTracker(path: string): string | undefined {
   if (!existsSync(path) || backedUpThisRun.has(path)) return undefined;
   backedUpThisRun.add(path);
+  if (!isScratch(path)) dailySnapshot(path);
   const dir = dirname(path);
   const base = basename(path).replace(/\.xlsx$/i, '');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -210,6 +214,42 @@ export function snapshotTracker(path: string): string | undefined {
     /* pruning is best-effort */
   }
   return dest;
+}
+
+/**
+ * Keep the tracker as it was before the first tool write of each day, forever.
+ *
+ * The rolling autobackups above sit next to the tracker (in OneDrive) and keep
+ * 5: on 2026-12-01 they had all rotated past a bad publish run before anyone
+ * noticed, and only OneDrive's version history had the reviewers' notes. These
+ * copies live OUTSIDE OneDrive (`tools/out/tracker-snapshots/`, gitignored, or
+ * DT_TRACKER_SNAPSHOT_DIR) as `<tracker folder>/<name>.<YYYY-MM-DD>.xlsx` (local
+ * date; grouped by folder because every per-tenant tracker is called
+ * migration-tracker.xlsx) and are never pruned. The first copy of a day is kept.
+ * Best-effort: never blocks the write it protects.
+ */
+export function dailySnapshot(path: string, opts: { dir?: string; now?: Date } = {}): string | undefined {
+  const now = opts.now ?? new Date();
+  const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const root = opts.dir ?? (process.env['DT_TRACKER_SNAPSHOT_DIR'] || joinPath(OUT_DIR, 'tracker-snapshots'));
+  const folder = joinPath(root, basename(dirname(resolvePath(path))));
+  const dest = joinPath(folder, `${basename(path).replace(/\.xlsx$/i, '')}.${day}.xlsx`);
+  if (existsSync(dest)) return undefined;
+  try {
+    mkdirSync(folder, { recursive: true });
+    copyFileSync(path, dest);
+    return dest;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A tracker in the OS temp folder is a scratch file (every test writes there); no daily copy of it. */
+function isScratch(path: string): boolean {
+  const real = (p: string) => { try { return realpathSync.native(p); } catch { return resolvePath(p); } };
+  const tmp = real(tmpdir()).toLowerCase();
+  const p = real(resolvePath(path)).toLowerCase();
+  return p === tmp || p.startsWith(tmp + sep);
 }
 
 /** Coerce any exceljs cell value to a plain string. */
