@@ -1669,6 +1669,19 @@ describe('rewriteDql — by-clause dims the new key does not carry', () => {
     assert.ok(r.rewritten.includes('by:{DBClusterIdentifier, Role}'), r.rewritten);
     assert.ok(!r.warnings.some((w) => w.kind === 'dim-not-carried'));
   });
+
+  it('reads the dimensions from the live key, never from a key in a comment', () => {
+    // sfz80352 FCZ ZScaler EC2 CPU (alert batch-17, 2026-12-15): a commented-out
+    // classic query's converted key pruned AutoScalingGroupName from the live split,
+    // and the lookup on it failed "no field AutoScalingGroupName" (original: 9 series).
+    const q =
+      'timeseries avg(cloud.aws.zscaler_cloudconnectors.smedge_cpu_utilization.By.AutoScalingGroupName), by:{ AutoScalingGroupName, aws.account.id}\n' +
+      '| lookup [smartscapeNodes "AWS_AUTOSCALING_AUTOSCALINGGROUP"], lookupField: name, sourceField:AutoScalingGroupName\n' +
+      '/*timeseries {CPU = avg(`cloud.aws.ec2.CPUUtilization.By.InstanceId`)}, by:{dt.smartscape.aws_ec2_instance}*/';
+    const r = rewriteDql(q, buildIndex([]));
+    assert.match(r.rewritten, /by:\{ AutoScalingGroupName, aws\.account\.id\}/, r.rewritten);
+    assert.ok(!r.warnings.some((w) => w.kind === 'dim-not-carried'));
+  });
 });
 
 describe('rewriteDql — enriched tag reads become native metric dimensions', () => {

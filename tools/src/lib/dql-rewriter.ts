@@ -4042,7 +4042,13 @@ function dropCustomDeviceGroup(input: string, transforms: Transform[]): string {
 const NEW_KEY_RE = /`?(cloud\.aws\.[a-z0-9_]+\.[A-Za-z0-9]+\.By\.[A-Za-z0-9._]+)`?/;
 
 function pruneByDimsNotOnKey(input: string, transforms: Transform[], warnings: Warning[]): string {
-  const keyM = NEW_KEY_RE.exec(input);
+  // Live code only: a key in a commented-out query (converted like the rest) is
+  // not the one the split belongs to. sfz80352 FCZ ZScaler EC2 CPU: a `/* … */`
+  // classic block's ec2 key pruned AutoScalingGroupName from the live split of a
+  // zscaler key this pattern does not match, and the lookup on it failed.
+  const comment = commentMask(input);
+  const live = [...input].map((ch, i) => (comment[i] ? (ch === '\n' ? ch : ' ') : ch)).join('');
+  const keyM = NEW_KEY_RE.exec(live);
   if (!keyM) return input;
   const dims = new Set(
     keyM[1]!.slice(keyM[1]!.indexOf('.By.') + 4).split('.').map((d) => d.toLowerCase())
@@ -4058,7 +4064,8 @@ function pruneByDimsNotOnKey(input: string, transforms: Transform[], warnings: W
   // on, leaving an alert that could never fire. `[^|]` keeps the match inside a
   // single pipeline stage; if it fails to match we simply prune nothing, which
   // is the safe direction.
-  const out = input.replace(/\btimeseries\b[^|]*?\bby\s*:\s*\{([^}]*)\}/g, (full, body: string) => {
+  const out = input.replace(/\btimeseries\b[^|]*?\bby\s*:\s*\{([^}]*)\}/g, (full, body: string, at: number) => {
+    if (comment[at]) return full;
     const parts = splitTopLevel(body).map((p) => p.trim()).filter(Boolean);
     const kept = parts.filter((p) => {
       const bare = p.replace(/`/g, '');
