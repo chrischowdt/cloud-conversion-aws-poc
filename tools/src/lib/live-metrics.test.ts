@@ -210,4 +210,45 @@ describe('matchLiveMetricByName', () => {
     // An alias adds a namespace; it never lets an unrelated one in.
     assert.equal(matchLiveMetricByName(live, 'cloud.aws.ec2.get_records_success'), undefined);
   });
+
+  it('prefers the variant carrying the dimensions the classic _by_ suffix names', () => {
+    // MWAA CPUUtilization by {Cluster, Environment} is the scheduler/worker CPU; by
+    // {DatabaseRole, Environment} the metadata database. Prod 2026-12-15: three
+    // "metadata DB writer CPU" alerts got the busier Cluster variant, lost their
+    // DatabaseRole split and returned nothing (classic 2-4 series).
+    const live: LiveMetricsIndex = {
+      byKey: new Map([
+        ['cloud.aws.mwaa.CPUUtilization.By.Cluster.Environment', 95],
+        ['cloud.aws.mwaa.CPUUtilization.By.DatabaseRole.Environment', 52],
+      ]),
+      byBase: new Map(),
+    };
+    assert.equal(
+      matchLiveMetricByName(live, 'cloud.aws.mwaa.cpu_utilization_by_database_role'),
+      'cloud.aws.mwaa.CPUUtilization.By.DatabaseRole.Environment'
+    );
+    // No suffix, or one naming no variant's dimension: the busiest variant, as before.
+    assert.equal(matchLiveMetricByName(live, 'cloud.aws.mwaa.cpu_utilization'), 'cloud.aws.mwaa.CPUUtilization.By.Cluster.Environment');
+    assert.equal(matchLiveMetricByName(live, 'cloud.aws.mwaa.cpu_utilization_by_region'), 'cloud.aws.mwaa.CPUUtilization.By.Cluster.Environment');
+    // A caller that stripped the suffix before matching passes the key it came from.
+    assert.equal(
+      matchLiveMetricByName(live, 'cloud.aws.mwaa.cpu_utilization', 'cloud.aws.mwaa.cpu_utilization_by_database_role'),
+      'cloud.aws.mwaa.CPUUtilization.By.DatabaseRole.Environment'
+    );
+  });
+
+  it('keeps the busiest variant over a finer one of the same measurement', () => {
+    // ALB per-AZ variants are collected in 3 Prod accounts, the per-LB ones in 192.
+    const live: LiveMetricsIndex = {
+      byKey: new Map([
+        ['cloud.aws.applicationelb.HTTPCode_ELB_4XX_Count.By.LoadBalancer', 1166],
+        ['cloud.aws.applicationelb.HTTPCode_ELB_4XX_Count.By.AvailabilityZone.LoadBalancer', 9],
+      ]),
+      byBase: new Map(),
+    };
+    assert.equal(
+      matchLiveMetricByName(live, 'cloud.aws.applicationelb.http_code_elb_4xx_count_sum_by_availability_zone'),
+      'cloud.aws.applicationelb.HTTPCode_ELB_4XX_Count.By.LoadBalancer'
+    );
+  });
 });

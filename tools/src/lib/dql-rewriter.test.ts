@@ -2531,6 +2531,27 @@ describe('tag keys are read with the casing resources actually use', () => {
   });
 });
 
+describe('Tier 5 name match keeps the dimensions classic named', () => {
+  it('splits MWAA CPU by DatabaseRole, the metadata database, not by worker Cluster', () => {
+    // Prod 2026-12-15: three "metadata DB writer CPU" alerts got the busier
+    // By.Cluster.Environment (worker CPU), lost the DatabaseRole split, returned 0
+    // series where classic had 2-4. Tier 4 strips `_by_database_role` before Tier 5.
+    const live = {
+      byKey: new Map([
+        ['cloud.aws.mwaa.CPUUtilization.By.Cluster.Environment', 95],
+        ['cloud.aws.mwaa.CPUUtilization.By.DatabaseRole.Environment', 52],
+      ] as Array<[string, number]>),
+      byBase: new Map([['cloud.aws.mwaa.CPUUtilization', ['cloud.aws.mwaa.CPUUtilization.By.Cluster.Environment', 'cloud.aws.mwaa.CPUUtilization.By.DatabaseRole.Environment']]]),
+    };
+    const r = rewriteDql(
+      'timeseries cpu=avg(cloud.aws.mwaa.cpu_utilization_by_database_role),by:{dt.entity.custom_device,DatabaseRole}',
+      { ...buildIndex([]), liveMetrics: live } as any
+    );
+    assert.match(r.rewritten, /`cloud\.aws\.mwaa\.CPUUtilization\.By\.DatabaseRole\.Environment`/);
+    assert.match(r.rewritten, /by:\{dt\.smartscape\.aws_mwaa_environment,\s*DatabaseRole\}/);
+  });
+});
+
 describe('Pass 1.57 — the metric variant that covers the resources', () => {
   // nic55601 2026-10-27, distinct dt.smartscape_source.id over 3 days.
   const live = (entities: Record<string, number>) => {
@@ -2630,6 +2651,60 @@ describe('Pass 2.52 — a node name inside a timeseries reads the metric dimensi
     assert.doesNotMatch(kinesis.rewritten, /contains\(StreamName/, 'kinesis node names are ARNs');
     const own = 'timeseries e = sum(`cloud.aws.lambda.Errors.By.FunctionName`, filter:{ startsWith(getNodeName(dt.smartscape.aws_lambda_function), "edk") }), by:{dt.smartscape.aws_lambda_function}';
     assert.equal(rewriteDql(own, buildIndex([])).rewritten, own);
+  });
+
+  it('reads a load balancer name from LoadBalancer, which holds the classic name', () => {
+    // Classic ALB/NLB entities are named `app/<name>/<id>`, exactly the series'
+    // LoadBalancer dimension; the new node is named `<name>`. sfz80352 2026-12-15:
+    // the Standard TargetResponseTime alert excludes "app/efh-services-ingress".
+    const r = rewriteDql(
+      'timeseries t = avg(cloud.aws.applicationelb.target_response_time, filter:{ not(contains(entityName(dt.entity.custom_device), "app/efh-services-ingress")) }), by:{dt.entity.custom_device}',
+      ix('cloud.aws.applicationelb.target_response_time', 'cloud.aws.applicationelb.TargetResponseTime.By.LoadBalancer.TargetGroup'),
+    );
+    assert.match(r.rewritten, /filter:\{ not\(contains\(LoadBalancer, "app\/efh-services-ingress"\)\) \}/);
+  });
+});
+
+describe('a load balancer name compared with its classic app/ or net/ form, after the timeseries', () => {
+  const ix = buildIndex([{
+    classicMetricId: 'cloud.aws.applicationelb.http_code_target_5xx_count_sum_by_availability_zone_target_group',
+    newDtMetricKey: 'cloud.aws.applicationelb.HTTPCode_Target_5XX_Count.By.LoadBalancer.TargetGroup',
+    service: 'applicationelb',
+  } as any]);
+  const classic = (filter: string) =>
+    'timeseries v = sum(cloud.aws.applicationelb.http_code_target_5xx_count_sum_by_availability_zone_target_group), by:{ dt.entity.custom_device, TargetGroup}\n' +
+    '| fieldsAdd app = entityName(dt.entity.custom_device)\n' + filter;
+
+  it('rebuilds the classic name from the node ARN', () => {
+    // BBT 5XX Increase: classic 17 series; node name ("noc-core-…") never starts
+    // with "app/noc-core", so 0; the name from the ARN, 12 (no AZ split on this variant).
+    const r = rewriteDql(classic('| filter startsWith(app, "app/noc-core")'), ix);
+    assert.match(
+      r.rewritten,
+      /\| fieldsAdd app = splitString\(getNodeField\(dt\.smartscape\.aws_elasticloadbalancingv2_loadbalancer, "aws\.arn"\), "loadbalancer\/"\)\[1\]\n/,
+      r.rewritten,
+    );
+  });
+
+  it('keeps the auto-named column of a bare fieldsAdd entityName(x)', () => {
+    // EFH TargetResponseTime: the later filter reads `dt.smartscape.….name`; reading
+    // the ARN before the column was named left an unnamed expression (FIELD_DOES_NOT_EXIST).
+    const r = rewriteDql(
+      'timeseries v = sum(cloud.aws.applicationelb.http_code_target_5xx_count_sum_by_availability_zone_target_group), by:{ dt.entity.custom_device, TargetGroup}\n' +
+        '| fieldsAdd entityName(dt.entity.custom_device)\n' +
+        '| filter contains(dt.entity.custom_device.name, "app/efh-services-ingress")',
+      ix,
+    );
+    assert.match(
+      r.rewritten,
+      /\| fieldsAdd `dt\.smartscape\.aws_elasticloadbalancingv2_loadbalancer\.name` = splitString\(getNodeField\(dt\.smartscape\.aws_elasticloadbalancingv2_loadbalancer, "aws\.arn"\), "loadbalancer\/"\)\[1\]\n/,
+      r.rewritten,
+    );
+  });
+
+  it('leaves the node name where no classic-form literal is compared', () => {
+    const r = rewriteDql(classic('| filter contains(app, "noc-core")'), ix);
+    assert.match(r.rewritten, /\| fieldsAdd app = getNodeName\(dt\.smartscape\.aws_elasticloadbalancingv2_loadbalancer\)\n/);
   });
 });
 

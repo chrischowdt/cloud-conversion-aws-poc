@@ -195,8 +195,15 @@ const CLASSIC_SERVICE_ALIASES: Record<string, string[]> = {
  * classic folds it away (`cluster_statusred`). Measured 2026-11-17: es
  * ClusterStatus.red/yellow equal to classic on 86 of 86 Lower and 53 of 53 Prod
  * domains (red; yellow 79 of 86 and 53 of 53).
+ *
+ * Several dimensional variants can match; the one carrying the most data wins,
+ * except where the variants measure different things. MWAA CPUUtilization by
+ * {Cluster, Environment} is the scheduler/worker CPU, by {DatabaseRole,
+ * Environment} the metadata database; classic names the one it means in a
+ * `_by_<dims>` suffix (`cpu_utilization_by_database_role`). `dimsFrom` is the key
+ * that suffix is read from, for a caller that stripped it before matching.
  */
-export function matchLiveMetricByName(index: LiveMetricsIndex, classicKey: string): string | undefined {
+export function matchLiveMetricByName(index: LiveMetricsIndex, classicKey: string, dimsFrom: string = classicKey): string | undefined {
   const m = /^(?:builtin:|ext:|dt\.)?cloud\.aws\.([a-z0-9_]+)\.(.+)$/.exec(classicKey);
   if (!m) return undefined;
   const service = m[1]!.toLowerCase();
@@ -204,13 +211,27 @@ export function matchLiveMetricByName(index: LiveMetricsIndex, classicKey: strin
   const wanted = new Set(squashClassicMetricName(m[2]!));
   if (wanted.size === 0) return undefined;
 
-  let best: { key: string; series: number } | undefined;
+  const candidates: Array<{ key: string; series: number; dims: string[] }> = [];
   for (const [key, series] of index.byKey) {
-    const p = /^cloud\.aws\.([a-z0-9_]+)\.([A-Za-z0-9_.]+?)(?:\.By\..*)?$/.exec(key);
+    const p = /^cloud\.aws\.([a-z0-9_]+)\.([A-Za-z0-9_.]+?)(?:\.By\.(.*))?$/.exec(key);
     if (!p || !services.has(p[1]!.toLowerCase())) continue;
     if (!wanted.has(p[2]!.toLowerCase().replace(/[_.]/g, ''))) continue;
-    // Several dimensional variants can match; prefer the one carrying data.
-    if (!best || series > best.series) best = { key, series };
+    const dims = (p[3] ?? '').split('.').filter(Boolean).map((d) => d.toLowerCase().replace(/_/g, ''));
+    candidates.push({ key, series, dims });
   }
-  return best?.key;
+  if (candidates.length === 0) return undefined;
+  const busiest = candidates.reduce((a, b) => (b.series > a.series ? b : a));
+
+  // The dimensions classic names in a `_by_<dims>` suffix, squashed (`databaserole`).
+  const by = /_by_(.+)$/.exec(dimsFrom.toLowerCase());
+  const classicDims = by ? by[1]!.replace(/_/g, '') : '';
+  if (!classicDims) return busiest.key;
+  const named = (c: { dims: string[] }) => c.dims.filter((d) => d.length >= 3 && classicDims.includes(d)).length;
+  const preferred = candidates.reduce((a, b) => (named(b) > named(a) || (named(b) === named(a) && b.series > a.series) ? b : a));
+  // A finer variant of the busiest one (its dimensions plus more, e.g. ALB
+  // By.AvailabilityZone.LoadBalancer over By.LoadBalancer) is the same
+  // measurement, collected in far fewer accounts (Prod: 3 vs 192). Keep the busiest
+  // there; the rewriter's dimension passes settle the split as before.
+  if (named(preferred) <= named(busiest) || busiest.dims.every((d) => preferred.dims.includes(d))) return busiest.key;
+  return preferred.key;
 }

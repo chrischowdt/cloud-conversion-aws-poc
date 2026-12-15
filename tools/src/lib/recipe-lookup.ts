@@ -326,7 +326,9 @@ function applyDimOverride(index: RecipeIndex, synthetic: MappingEntry): DimOverr
 export function lookupClassicKey(
   index: RecipeIndex,
   classicMetricId: string,
-  tryNormalization = true
+  tryNormalization = true,
+  /** The key before Tier 4 normalized it: its `_by_<dims>` suffix guides Tier 5's variant choice. */
+  unnormalizedKey: string = classicMetricId
 ): LookupResult {
   let entry = index.byClassicId.get(classicMetricId);
   if (!entry) entry = index.byDqlClassicKey.get(classicMetricId);
@@ -390,7 +392,7 @@ export function lookupClassicKey(
   // `tryNormalization` guards the recursion to one level.
   if (tryNormalization) {
     for (const cand of classicSnakeCandidates(classicMetricId)) {
-      const r = lookupClassicKey(index, cand, false);
+      const r = lookupClassicKey(index, cand, false, classicMetricId);
       if (r.kind === 'mapped-no-recipe') {
         // Synthetic entries are freshly built, so annotating is safe.
         r.entry.notes =
@@ -419,7 +421,7 @@ export function lookupClassicKey(
   // namespace, so it cannot invent a mapping the way a looser string match
   // could. It is still a NAME match, so the note says so for the reviewer.
   if (index.liveMetrics) {
-    const hit = matchLiveMetricByName(index.liveMetrics, classicMetricId);
+    const hit = matchLiveMetricByName(index.liveMetrics, classicMetricId, unnormalizedKey);
     if (hit) {
       const synthetic: MappingEntry = {
         service: serviceFromNewKey(hit),

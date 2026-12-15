@@ -1213,6 +1213,9 @@ export function rewriteDql(input: string, index: RecipeIndex): RewriteResult {
   warnDeadMetricVariant(rewritten, index, warnings);
   rewritten = rewriteSmartscapeIdFilter(rewritten, transforms);
   rewritten = nameBareEntityOperands(rewritten, transforms);
+  // After naming: a load balancer name compared with its classic `app/<name>/<id>`
+  // form is read from the ARN (a bare operand must already carry its column name).
+  rewritten = rewriteClassicElbName(rewritten, original, transforms);
   rewritten = dedupeFieldsClauses(rewritten, transforms);
   rewritten = dedupeByClauses(rewritten, transforms);
   rewritten = nullSafeNegatedTagMatches(rewritten, original, transforms);
@@ -2625,6 +2628,10 @@ const NAME_DIMENSION: Record<string, { keyDim: string; column: string }> = {
   aws_sns_topic: { keyDim: 'TopicName', column: 'TopicName' },
   aws_stepfunctions_statemachine: { keyDim: 'StateMachineArn', column: 'StateMachineArn' },
   aws_opensearchservice_domain: { keyDim: 'DomainName', column: 'DomainName' },
+  // Not the node name: the CLASSIC name. Classic ALB/NLB entities are named
+  // `app/<name>/<id>`, which is the LoadBalancer dimension; the node is named
+  // `<name>`. sfz80352 2026-12-15: 4 alerts compare with "app/…" literals.
+  aws_elasticloadbalancingv2_loadbalancer: { keyDim: 'LoadBalancer', column: 'LoadBalancer' },
 };
 const NODE_NAME_READ =
   /getNodeName\(\s*`?dt\.smartscape\.([a-z0-9_]+)`?\s*\)|getNodeField\(\s*`?dt\.smartscape\.([a-z0-9_]+)`?\s*,\s*"name"\s*\)/g;
@@ -2654,6 +2661,32 @@ function rewriteNodeNameInTimeseries(input: string, original: string, transforms
     if (next !== body) out = out.slice(0, cmd.start) + next + out.slice(cmd.end);
   }
   return out;
+}
+
+// After the timeseries there is no LoadBalancer column unless the split has it,
+// so a load balancer's classic name (`app/<name>/<id>`) comes from its ARN
+// (`…:loadbalancer/app/<name>/<id>`). Only where the query compares against that
+// classic form: elsewhere the node name serves (contains "cuw" matches both).
+// sfz80352 BBT 5XX Increase: classic 17 series, node name 0, this 12.
+const ELB_NAME_READ =
+  /getNodeName\(\s*`?dt\.smartscape\.aws_elasticloadbalancingv2_loadbalancer`?\s*\)|getNodeField\(\s*`?dt\.smartscape\.aws_elasticloadbalancingv2_loadbalancer`?\s*,\s*"name"\s*\)/g;
+
+function rewriteClassicElbName(input: string, original: string, transforms: Transform[]): string {
+  if (/getNode(?:Name|Field)\s*\(/.test(original)) return input;
+  if (!/"\*?(?:app|net)\//.test(input)) return input;
+  const cmds = timeseriesCommands(input);
+  const mask = codeMask(input);
+  return input.replace(ELB_NAME_READ, (m: string, at: number) => {
+    if (!mask[at] || cmds.some((c) => at >= c.start && at < c.end)) return m;
+    const after = 'splitString(getNodeField(dt.smartscape.aws_elasticloadbalancingv2_loadbalancer, "aws.arn"), "loadbalancer/")[1]';
+    transforms.push({
+      kind: 'entity-dim',
+      before: m,
+      after,
+      detail: 'the query compares with the classic load balancer name (app/<name>/<id>); the node name is <name>, the ARN ends in the classic one',
+    });
+    return after;
+  });
 }
 
 // ─── Pass 2.51: management-zone attribute filter → the zones' tag filters ────
