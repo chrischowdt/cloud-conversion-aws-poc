@@ -2820,14 +2820,15 @@ describe('an AWS node’s own tags and customProperties (2026-10-28)', () => {
     assert.match(already.rewritten, /\| fieldsAdd appci = lower\(tags\[ApplicationCI\]\)/);
   });
 
-  it('keeps the line break after a bare fieldsAdd it names, even in a comment', () => {
+  it('keeps the line break after a commented-out bare fieldsAdd', () => {
     // Untitled notebookV: `// | fieldsAdd entityName(id)` swallowed the next, live,
-    // `| fields …` line into the comment, so it silently stopped running.
+    // `| fields …` line into the comment, so it silently stopped running. Naming
+    // reads live code only (2026-12-18), so the comment is not named at all.
     const r = rewriteDql(
       'fetch `dt.entity.cloud:aws:ecs`\n// | fieldsAdd entityName(id)\n| fields id, entity.name\n',
       buildIndex([]),
     );
-    assert.match(r.rewritten, /\/\/ \| fieldsAdd `id\.name` = getNodeName\(id\)\n\| fields id, name\n$/);
+    assert.match(r.rewritten, /\n\/\/ \| fieldsAdd getNodeName\(id\)\n\| fields id, name\n$/);
   });
 
   it('reads the node’s own ARN from aws.arn', () => {
@@ -2921,5 +2922,69 @@ describe('Pass 2.9 — an entity column filled with classic ids is dropped', () 
     assert.match(rewriteDql(mixed, buildIndex([])).rewritten, /CUSTOM_DEVICE-126D88C790455D17/);
     const used = q + '\n| summarize v = sum(arraySum(v)), by:{dt.entity.custom_device}';
     assert.match(rewriteDql(used, buildIndex([])).rewritten, /CUSTOM_DEVICE-126D88C790455D17/);
+  });
+});
+
+describe('Prod alert batches 21-35 prepare findings (2026-12-18)', () => {
+  it('names a bare fieldsAdd operand that a comment follows, and keeps the comment', () => {
+    // ESW AuroraReplicaLag: a `//| filter …` line after the operand ended it at the
+    // comment's `|`, so the later `.name` filter failed (FIELD_DOES_NOT_EXIST).
+    // 143 Prod alerts end that way, most with the ported `/*CLASSIC ALERT CONFIG*/` block.
+    const line =
+      'timeseries val = avg(cloud.aws.docdb.write_latency), interval:1m, by:{dt.entity.custom_device}| fieldsAdd entityName(dt.entity.custom_device)';
+    const named = /\| fieldsAdd `dt\.smartscape\.aws_docdb_dbcluster\.name` = getNodeName\(dt\.smartscape\.aws_docdb_dbcluster\)/;
+    const slash = rewriteDql(`${line}\n\n//| filter dt.entity.custom_device == "x"\n| filter dt.entity.custom_device.name == "c1"`, buildIndex([]));
+    assert.match(slash.rewritten, named);
+    assert.match(slash.rewritten, /\n\n\/\/\| filter dt\.smartscape\.aws_docdb_dbcluster == "x"\n\| filter dt\.smartscape\.aws_docdb_dbcluster\.name == "c1"$/);
+    const block = rewriteDql(`${line}/*CLASSIC ALERT CONFIG\n\nQueryDefinition:{"a":1}\n*/`, buildIndex([]));
+    assert.match(block.rewritten, named);
+    assert.match(block.rewritten, /\)\/\*CLASSIC ALERT CONFIG\n\nQueryDefinition:\{"a":1\}\n\*\/$/);
+  });
+
+  it('keeps a caseSensitive argument on the classic tag matchesValue', () => {
+    // CPN EC2 CPU Utilization is High (batch-30) and CPN RDS DiskQueueDepth.
+    const r = rewriteDql(
+      'timeseries cpu_utilization = avg(cloud.aws.ec2.cpu_utilization), by: { dt.entity.custom_device }\n' +
+        '| fieldsAdd tags = entityAttr(dt.entity.custom_device,"tags")\n' +
+        '| filter matchesValue(tags,"*ApplicationCI:cpn*", caseSensitive:false)\n' +
+        '| fieldsRemove tags',
+      buildIndex([]),
+    );
+    assert.match(r.rewritten, /\| filter matchesValue\(tags\[ApplicationCI\], "cpn\*", caseSensitive:false\)\n/);
+    assert.deepEqual(lintQuery(r.rewritten).filter((f) => f.severity === 'blocking').map((f) => f.ruleId), []);
+  });
+
+  it('reads the classic integration’s ARN: and location: tags from aws.arn and aws.region', () => {
+    // DHW SQS (batch-28). Classic devices carry a plain `ARN:arn\:aws\:…` tag (51,626 on
+    // Prod) and `location:<region>` (110,785); no AWS tag uses either key, and the new
+    // SQS nodes have aws.arn and aws.region on 5,014 of 5,014. The escaped quote inside
+    // the pattern's character class used to end the string early.
+    const r = rewriteDql(
+      'timeseries sum(cloud.aws.sqs.approximate_number_of_messages_visible_sum ), by:{dt.entity.custom_device}\n' +
+        '| fieldsAdd tags = entityAttr(dt.entity.custom_device,"tags")\n' +
+        String.raw`| parse toString(tags), "LD 'ARN:' [^,^\"]*:arn"` + '\n' +
+        String.raw`| parse toString(tags), "LD 'location:' [^,^\"]*:region"` + '\n' +
+        '| fieldsAdd arn = unescape(arn)',
+      buildIndex([]),
+    );
+    assert.match(r.rewritten, /\| fieldsAdd arn = getNodeField\(dt\.smartscape\.aws_sqs_queue, "aws\.arn"\)\n/);
+    assert.match(r.rewritten, /\| fieldsAdd region = getNodeField\(dt\.smartscape\.aws_sqs_queue, "aws\.region"\)\n/);
+    assert.doesNotMatch(r.rewritten, /parse toString/);
+  });
+
+  it('searches every tag for a keyless wildcard, as classic did', () => {
+    // 18 ARL OpenSearch alerts and DRE ECS on Prod. Measured (ARL Average Cluster Node
+    // CPU, 24h): classic 2 series, the record passed as is 0, toString() of it 2.
+    const r = rewriteDql(
+      'timeseries { avg(cloud.aws.es.cpu_utilization_average_by_client_id) }, by: { dt.entity.custom_device }, filter: { matchesValue(entityAttr(dt.entity.custom_device, "tags"), "*arl*") }',
+      buildIndex([]),
+    );
+    assert.match(r.rewritten, /filter: \{ matchesValue\(toString\(getNodeField\(dt\.smartscape\.aws_opensearchservice_domain, "tags:aws"\)\), "\*arl\*"\) \}/);
+    assert.deepEqual(lintQuery(r.rewritten).filter((f) => f.severity === 'blocking').map((f) => f.ruleId), []);
+    const viaVar = rewriteDql(
+      'timeseries c = avg(cloud.aws.ecs.cpu_reservation), by:{dt.entity.custom_device}\n| fieldsAdd tags = entityAttr(dt.entity.custom_device, "tags")\n| filter matchesValue(tags, "*dre*")',
+      buildIndex([]),
+    );
+    assert.match(viaVar.rewritten, /\| filter matchesValue\(toString\(tags\), "\*dre\*"\)$/);
   });
 });

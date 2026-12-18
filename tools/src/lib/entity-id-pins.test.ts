@@ -52,6 +52,14 @@ describe('rewriteEntityIdPins — inside the timeseries filter', () => {
     assert.equal(run(wild, arns({ [A]: ARN_A })).out, wild);
   });
 
+  it('converts contains(dim, "ID") like ==, since one id only contains another when they are equal', () => {
+    // Prod ES CPU utilization by client id (batch-25, classic 52 series) and CUX:
+    // NOT(contains(dim, id)) became a contains on a Smartscape id, which dropped every series.
+    const q = `timeseries v = avg(x), filter:{NOT(contains(dt.entity.custom_device, "${A}"))}, by:{dt.entity.custom_device}`;
+    assert.equal(run(q, arns({ [A]: ARN_A })).out, `timeseries v = avg(x), filter:{NOT(aws.arn == "${ARN_A}")}, by:{dt.entity.custom_device}`);
+    assert.equal(run(q, arns({})).out, q);
+  });
+
   it('keeps != as !=', () => {
     const q = `timeseries v = avg(x), filter:{ dt.entity.custom_device != "${A}" }`;
     assert.match(run(q, arns({ [A]: ARN_A })).out, /aws\.arn != "arn:aws:es:us-east-2:/);

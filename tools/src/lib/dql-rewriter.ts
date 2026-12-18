@@ -3121,6 +3121,11 @@ function escapeRegExp(s: string): string {
 // (`contains(tags, "arn:aws:kafka:…")` — 120 uses in the corpus, where `arn` is
 // a value fragment rather than a tag key).
 const CLASSIC_REGION_TAG = /^location$/i;
+/**
+ * The classic integration's own `ARN:arn\:aws\:…` tag (51,626 Prod devices, colons
+ * escaped). No AWS tag uses the key; every new node has aws.arn (SQS 5,014 of 5,014).
+ */
+const CLASSIC_ARN_TAG = /^ARN$/;
 /** `tags` passed bare to a string function — the shape Pass 2.75 fixes. */
 const STRING_FN_NAMES = 'matchesPhrase|matchesValue|contains|startsWith|endsWith|lower|upper';
 
@@ -3485,7 +3490,8 @@ const tagKeyRef = (key: string): string => {
  * map: in a query that lists AWS nodes, a bare `tags` is the node's record.
  */
 const OWN_NODE = '';
-const regionRead = (dim: string): string => (dim === OWN_NODE ? 'aws.region' : `getNodeField(${dim}, "aws.region")`);
+const nodeFieldRead = (dim: string, field: string): string => (dim === OWN_NODE ? field : `getNodeField(${dim}, "${field}")`);
+const regionRead = (dim: string): string => nodeFieldRead(dim, 'aws.region');
 
 /**
  * True when the query lists AWS nodes and nothing else, so a bare `tags` (or
@@ -3560,7 +3566,8 @@ function rewriteTagReads(input: string, v: string, dim: string, transforms: Tran
   {
     const V = escapeRegExp(v);
     const inner = `toString\\(\\s*(?:arraySort\\(\\s*${V}\\s*\\)|${V})\\s*\\)`;
-    const parseRe = new RegExp(`\\|\\s*parse\\s+(?:(lower)\\(\\s*${inner}\\s*\\)|${inner})\\s*,\\s*"([^"]*)"`, 'g');
+    // The pattern may hold escaped quotes (`[^,^\"]*`, DHW SQS on Prod).
+    const parseRe = new RegExp(`\\|\\s*parse\\s+(?:(lower)\\(\\s*${inner}\\s*\\)|${inner})\\s*,\\s*"((?:[^"\\\\]|\\\\.)*)"`, 'g');
     // Pass 2.73's substring idiom with the toString() written inline rather than
     // on the variable: `contains(toString(tags), "ApplicationCI:arl")`.
     out = out.replace(
@@ -3582,9 +3589,13 @@ function rewriteTagReads(input: string, v: string, dim: string, transforms: Tran
     out = out.replace(parseRe, (full, lowered: string | undefined, pattern: string) => {
       const items = tagParseItems(pattern);
       if (!items) return full;
-      if (dim === LOOKUP_NODE && items.some(({ key }) => CLASSIC_REGION_TAG.test(key))) return full;
+      if (dim === LOOKUP_NODE && items.some(({ key }) => CLASSIC_REGION_TAG.test(key) || CLASSIC_ARN_TAG.test(key))) return full;
       const reads = items.map(({ key, name }) => {
-        const read = CLASSIC_REGION_TAG.test(key) ? regionRead(dim) : `${v}[${tagKeyRef(key)}]`;
+        const read = CLASSIC_REGION_TAG.test(key)
+          ? regionRead(dim)
+          : CLASSIC_ARN_TAG.test(key)
+            ? nodeFieldRead(dim, 'aws.arn')
+            : `${v}[${tagKeyRef(key)}]`;
         return `${name} = ${lowered ? `lower(${read})` : read}`;
       });
       const repl = `| fieldsAdd ${reads.join(', ')}`;
@@ -3782,17 +3793,28 @@ function rewriteAwsTagFilters(input: string, transforms: Transform[]): string {
   // and `"*env:stg*"` (ETD ECS and Redis Insights, 25 tiles). Without `[AWS]`
   // to anchor it a leading `*` could extend the key, so only a measured key.
   // The brackets and colon may be backslash-escaped (`"*\[AWS\]ApplicationCI\:cbs*"`,
-  // 4 CBS SQS tiles).
-  out = out.replace(new RegExp(`\\bmatchesValue\\(\\s*(${tags})\\s*,\\s*"(\\*?)(\\\\?\\[AWS\\\\?\\])?([A-Za-z][\\w-]*)\\\\?:([^":\\\\]+)"\\s*\\)`, 'g'),
-    (full, te: string, star: string, aws: string | undefined, key: string, val: string) => {
+  // 4 CBS SQS tiles). A `caseSensitive:` argument is kept (CPN EC2 CPU and RDS
+  // DiskQueueDepth on Prod, 2026-12-18).
+  out = out.replace(new RegExp(`\\bmatchesValue\\(\\s*(${tags})\\s*,\\s*"(\\*?)(\\\\?\\[AWS\\\\?\\])?([A-Za-z][\\w-]*)\\\\?:([^":\\\\]+)"(\\s*,\\s*caseSensitive\\s*:\\s*(?:true|false))?\\s*\\)`, 'g'),
+    (full, te: string, star: string, aws: string | undefined, key: string, val: string, cs: string | undefined) => {
       if (star && !aws && !CANONICAL_TAG_KEYS[key.toLowerCase()] && !CLASSIC_REGION_TAG.test(key)) return full;
       const dim = /getNodeField\(\s*([^,()]+?)\s*,/.exec(te)?.[1];
       // `location` is the region auto-tag; read the field — but only when we know the node.
       if (CLASSIC_REGION_TAG.test(key) && !dim) return full;
       const repl = CLASSIC_REGION_TAG.test(key)
-        ? `matchesValue(getNodeField(${dim}, "aws.region"), ${JSON.stringify(val)})`
-        : `matchesValue(${te.trim()}[${canonicalTagKey(key)}], ${JSON.stringify(val)})`;
+        ? `matchesValue(getNodeField(${dim}, "aws.region"), ${JSON.stringify(val)}${cs ?? ''})`
+        : `matchesValue(${te.trim()}[${canonicalTagKey(key)}], ${JSON.stringify(val)}${cs ?? ''})`;
       transforms.push({ kind: 'entity-dim', before: full, after: repl, detail: `classic tag matchesValue → the same match on the tag-record key (${key})` });
+      return repl;
+    });
+  // A keyless wildcard (`"*arl*"`) searched every classic "Key:value" string. The
+  // record's JSON text holds every key and value, so the same search runs on
+  // toString() of it. 18 ARL OpenSearch alerts and DRE ECS on Prod; measured on
+  // ARL Average Cluster Node CPU (24h): classic 2 series, the bare record 0, this 2.
+  out = out.replace(new RegExp(`\\bmatchesValue\\(\\s*(${tags})\\s*,\\s*("\\*[^":*\\\\]+\\*")`, 'g'),
+    (full, te: string, lit: string) => {
+      const repl = `matchesValue(toString(${te.trim()}), ${lit}`;
+      transforms.push({ kind: 'entity-dim', before: full, after: repl, detail: 'keyless tag wildcard → the same search on the tag record’s text (every key and value)' });
       return repl;
     });
   return out;
@@ -3875,29 +3897,35 @@ function autoNameFor(operand: string): string | null {
   return null;
 }
 function nameBareEntityOperands(input: string, transforms: Transform[]): string {
-  return input.replace(/(\|\s*fieldsAdd\s+)([^|]+)/g, (full, head: string, body: string) => {
-    const parts = splitTopLevel(body);
+  // Live code only. A comment right after the operand (a `//| filter …` line, or
+  // the `/*CLASSIC ALERT CONFIG …*/` block on 143 ported Prod alerts) ended the
+  // operand at a `|` inside the comment, so it went unnamed and a later
+  // `.name` filter failed (ESW AuroraReplicaLag, Prod batch-30, 2026-12-18).
+  // Commented-out code is left as written; the name goes into the original text.
+  const comment = commentMask(input);
+  const live = input.split('').map((ch, i) => (comment[i] && ch !== '\n' ? ' ' : ch)).join('');
+  const inserts: Array<{ at: number; text: string }> = [];
+  for (const m of live.matchAll(/(\|\s*fieldsAdd\s+)([^|]+)/g)) {
     const seen = new Set<string>();
-    let changed = false;
-    const out = parts.map((p) => {
+    let at = m.index! + m[1]!.length;
+    for (const p of splitTopLevel(m[2]!)) {
       const t = p.trim();
-      if (/^[^=]+=(?!=)/.test(t)) return p; // already `name = …`
-      const nm = autoNameFor(t);
-      if (!nm) return p;
-      changed = true;
-      let name = nm;
-      let i = 2;
-      while (seen.has(name)) name = `${nm}_${i++}`;
-      seen.add(name);
-      // Keep the operand's own surrounding whitespace. Trimming the line break
-      // that ends a commented-out `// | fieldsAdd entityName(x)` pulled the next,
-      // live, line into the comment (found on nic55601 Untitled notebookV).
-      return `${/^\s*/.exec(p)![0]}\`${name}\` = ${t}${/\s*$/.exec(p)![0]}`;
-    });
-    if (!changed) return full;
-    transforms.push({ kind: 'entity-dim', before: 'fieldsAdd <bare entity fn>', after: 'named', detail: 'named a bare getNodeName/getNodeField fieldsAdd operand (classic auto-named the column)' });
-    return `${head}${out.join(',')}`;
-  });
+      const nm = /^[^=]+=(?!=)/.test(t) ? null : autoNameFor(t); // skip `name = …`
+      if (nm) {
+        let name = nm;
+        let i = 2;
+        while (seen.has(name)) name = `${nm}_${i++}`;
+        seen.add(name);
+        inserts.push({ at: at + /^\s*/.exec(p)![0].length, text: `\`${name}\` = ` });
+      }
+      at += p.length + 1;
+    }
+  }
+  if (!inserts.length) return input;
+  let out = input;
+  for (const { at, text } of inserts.reverse()) out = out.slice(0, at) + text + out.slice(at);
+  transforms.push({ kind: 'entity-dim', before: 'fieldsAdd <bare entity fn>', after: 'named', detail: 'named a bare getNodeName/getNodeField fieldsAdd operand (classic auto-named the column)' });
+  return out;
 }
 
 // Filtering a smartscape ID dim against string values needs an explicit cast:

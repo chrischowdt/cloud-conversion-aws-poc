@@ -35,6 +35,8 @@ import type { EntityArnIndex } from './entity-arns.ts';
 const ARN_DIM = 'aws.arn';
 
 const CMP = /(`?dt\.entity\.([a-z0-9_:]+)`?)\s*(==|!=)\s*"([A-Z][A-Z0-9_:]*-[0-9A-F]{16})"/g;
+/** `contains(dim, "ID")`: one entity id contains another only when they are equal, so it is `==`. */
+const CONTAINS = /\bcontains\(\s*(`?dt\.entity\.([a-z0-9_:]+)`?)\s*,\s*"([A-Z][A-Z0-9_:]*-[0-9A-F]{16})"\s*\)/g;
 const IN_OPEN = /\bin\(\s*(`?dt\.entity\.([a-z0-9_:]+)`?)\s*,/g;
 const MV_OPEN = /\bmatchesValue\(\s*(`?dt\.entity\.([a-z0-9_:]+)`?)\s*,/g;
 const ID_LITERAL = /"([A-Z][A-Z0-9_:]*-[0-9A-F]{16})"/g;
@@ -74,6 +76,15 @@ function findHits(q: string, mask: boolean[]): Hit[] {
       ids: [m[4]!],
       op: m[3] as '==' | '!=',
     });
+  }
+
+  // Prod ES CPU utilization by client id (batch-25 prepare, 2026-12-18): classic
+  // `NOT(contains(dim, "CUSTOM_DEVICE-…"))` excluded one domain; as a contains on a
+  // Smartscape id it matched nothing and the NOT dropped all 52 series.
+  CONTAINS.lastIndex = 0;
+  for (let m = CONTAINS.exec(q); m; m = CONTAINS.exec(q)) {
+    if (!mask[m.index]) continue;
+    hits.push({ start: m.index, end: m.index + m[0].length, text: m[0], dimType: m[2]!, ids: [m[3]!], op: '==' });
   }
 
   IN_OPEN.lastIndex = 0;
