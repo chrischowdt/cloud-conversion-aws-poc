@@ -52,7 +52,7 @@ function item(objectId: string, rewritten: string): DetectorReviewItem {
  */
 export async function notebook(
   ids: string[],
-  decisions: Record<string, { decision: string; override?: string } | undefined>,
+  decisions: Record<string, { decision: string; override?: string; notes?: string } | undefined>,
   queries: Record<string, string> = {},
 ) {
   const content = buildDetectorNotebook('batch-07', ids.map((id) => item(id, queries[id] ?? APPROVED))) as unknown as {
@@ -64,7 +64,7 @@ export async function notebook(
     const objectId = id.slice('review-'.length);
     const d = decisions[objectId];
     if (!d) continue;
-    const plan = planCardSync(String(s.markdown), { decision: d.decision, override: d.override, reviewer: 'Alex' }, {
+    const plan = planCardSync(String(s.markdown), { decision: d.decision, override: d.override, reviewer: 'Alex', notes: d.notes }, {
       date: '2026-11-24',
       nowIso: '2026-11-24T08:00:00.000Z',
       queryHash: await queryHash(queries[objectId] ?? APPROVED),

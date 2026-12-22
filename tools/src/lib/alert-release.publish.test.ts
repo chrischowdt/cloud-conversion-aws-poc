@@ -48,6 +48,43 @@ async function readyPlan(w: World): Promise<SignedPlan<PublishPlan>> {
 }
 
 describe('checkAlert', () => {
+  it('an alert that runs as a person is checked and published as the fallback service user', async () => {
+    const person = 'b8455c88-0000-4000-8000-000000000001';
+    const fallback = 'e93b554a-0000-4000-8000-000000000002';
+    const w = await readyWorld();
+    w.live.set(ID, { value: { ...detectorValue(CLASSIC), executionSettings: { actor: person } }, updateToken: 'tok-live' });
+    const actor = (v: Record<string, unknown>) => (v.executionSettings as { actor?: string }).actor;
+    // The server's answer on nic55601 to a service user saving an alert that runs as a person.
+    w.putError = (_n, _validateOnly, body) =>
+      actor(body.value) === person
+        ? new SettingsApiError(
+            400,
+            'u',
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: 'Validation failed for 1 Validators.',
+                constraintViolations: [
+                  { path: 'builtin:davis.anomaly-detectors/0/executionSettings/actor', message: 'Provided actor is not a valid service user or access is restricted' },
+                ],
+              },
+            }),
+          )
+        : undefined;
+    const ctx = ctxOf(w, undefined, { fallbackActor: fallback });
+
+    const r = await checkAlert('batch-07', ID, ctx);
+    assert.equal(r.result, 'ready', JSON.stringify(r));
+    assert.match(r.reasons[0]!, new RegExp(`runs as the service user ${fallback}`));
+    const signed = (r as { signed: SignedPlan<PublishPlan> }).signed;
+    w.puts.length = 0;
+
+    assert.equal((await publishAlert(signed, ctx)).result, 'published');
+    assert.equal(realPuts(w).length, 1);
+    assert.equal(actor(realPuts(w)[0]!.body.value), fallback);
+    assert.equal(detectorQuery(realPuts(w)[0]!.body.value), APPROVED);
+  });
+
   it('ready returns a verifiable plan and logs one checked entry', async () => {
     const w = await readyWorld();
     const r = await checkAlert('batch-07', ID, ctxOf(w));
@@ -110,10 +147,13 @@ describe('checkAlert', () => {
 
   it('a live alert already on the approved query skips drift and is recorded', async () => {
     const w = await readyWorld({ live: APPROVED });
+    w.live.get(ID)!.value!.executionSettings = { queryOffset: 10 };
     w.audit = [auditRow('2026-10-20T10:00:00Z', OWNER, ID, detectorValue(CLASSIC), detectorValue(APPROVED))];
     const r = await checkAlert('batch-07', ID, ctxOf(w));
     assert.equal(r.result, 'recorded', JSON.stringify(r));
     assert.deepEqual(typesOf(w), ['recorded']);
+    // The batch page proves a publish by this hash against the live query.
+    assert.equal(w.ingested[0]!['cct.query_hash'], await queryHash(APPROVED));
   });
 
   it('check past the deadline writes nothing', async () => {
@@ -146,6 +186,7 @@ describe('publishAlert', () => {
     assert.equal(puts.length, 1);
     assert.equal(puts[0]!.body.updateToken, 'tok-live');
     assert.deepEqual(puts[0]!.body.value, signed.plan.value);
+    assert.deepEqual(puts[0]!.body.value.executionSettings, { queryOffset: 10 }, 'new AWS data arrives late: the alert waits 10 minutes');
     assert.equal(detectorQuery(w.live.get(ID)!.value), APPROVED);
     assert.deepEqual(typesOf(w), ['published']);
     assert.equal(w.ingested[0]!['cct.query_hash'], await queryHash(APPROVED));
@@ -230,6 +271,15 @@ describe('publishAlert', () => {
     const r = await publishAlert(signed, ctxOf(w));
     assert.equal(r.result, 'failed');
     assert.match((r as { reason: string }).reason, /stored value differs/);
+  });
+
+  it('a stored value without the query offset is failed', async () => {
+    const w = await readyWorld();
+    const signed = await readyPlan(w);
+    w.storeTransform = (v) => ({ ...v, executionSettings: {} });
+    const r = await publishAlert(signed, ctxOf(w));
+    assert.equal(r.result, 'failed');
+    assert.match((r as { reason: string }).reason, /stored value differs from what was written \(query offset\)/);
   });
 
   it('an ingest failure keeps published, with a warning', async () => {

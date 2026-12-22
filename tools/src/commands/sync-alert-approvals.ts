@@ -97,7 +97,7 @@ async function planNotebook(
     if ('error' in tile) result.notes.push(`${d.title}: ${tile.error}; the approval is stamped against an empty query.`);
     const hash = await queryHash('error' in tile ? '' : parseReviewQuery(tile.value).query);
     const row = sheet.get(d.objectId);
-    const plan: CardSyncPlan = planCardSync(next.sections[idx]!.markdown!, row && { decision: row['decision'], override: row['publish_override'], reviewer: row['reviewer'] }, {
+    const plan: CardSyncPlan = planCardSync(next.sections[idx]!.markdown!, row && { decision: row['decision'], override: row['publish_override'], reviewer: row['reviewer'], notes: row['notes'] }, {
       ...ctxBase,
       queryHash: hash,
       force: args.force && (only?.has(d.objectId) ?? false),

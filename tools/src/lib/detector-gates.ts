@@ -14,9 +14,11 @@ import { DAVIS_SERIES_CAP, SOURCE_ID_DIM, emittedEntityColumn, resolveBinding, t
 import {
   buildPublishValue,
   decideEntity,
+  hasPublishedValue,
   isAuthFailure,
   mapEventFields,
   publishedPartsEqual,
+  queryOffsetOf,
   staticColumns,
   withColumnAliases,
   withNodeNameColumn,
@@ -49,6 +51,13 @@ export interface GateCtx {
   run: (query: string, windowMs: number) => Promise<DqlResult>;
   /** The server's validation of a value, persisting nothing (a validateOnly PUT). */
   validate: (objectId: string, body: { value: Record<string, unknown>; updateToken?: string; schemaVersion?: string }) => Promise<void>;
+  /**
+   * The service user an alert is switched to when the server refuses the
+   * user it runs as. A service user may save an alert only when the alert
+   * runs as a service user, so one that runs as a person is refused.
+   * Unset: such an alert is skipped.
+   */
+  fallbackActor?: string;
 }
 
 export interface GateOutcome {
@@ -60,7 +69,16 @@ export interface GateOutcome {
   entityColumn?: string;
   /** The reviewer's override, when the entity decision went through it. */
   override?: PublishOverride;
-  diff: { query?: { before: string; after: string }; fields: EventTemplateChange[] };
+  /**
+   * `actor`: the user the alert runs as, when the publish switches it to the fallback service user.
+   * `offset`: the query offset in minutes, when the publish raises it (before: none when absent).
+   */
+  diff: {
+    query?: { before: string; after: string };
+    fields: EventTemplateChange[];
+    actor?: { before: string; after: string };
+    offset?: { before?: number; after: number };
+  };
   /** The value to write: present when ready, and on a server-validation skip. */
   value?: Record<string, unknown>;
   finalQuery?: string;
@@ -116,6 +134,45 @@ export function errText(e: unknown): string {
     return `HTTP ${e.status}: ${clip(fromBody(e.body) ?? e.body)}`;
   }
   return clip((e as Error)?.message ?? String(e));
+}
+
+const SERVICE_USER_EMAIL = /@service\.sso\.dynatrace\.com$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * The actor id for a fallback service user given as its id or its email
+ * (`<id>@service.sso.dynatrace.com`). Alerts store the bare id. Empty: none.
+ * Throws on anything else, so a typo never becomes an alert's run-as user.
+ */
+export function actorFromSetting(v: string | undefined): string | undefined {
+  const s = (v ?? '').trim().replace(SERVICE_USER_EMAIL, '').toLowerCase();
+  if (!s) return undefined;
+  if (!UUID.test(s)) throw new Error(`"${v}" is not a service user id or service user email (<id>@service.sso.dynatrace.com)`);
+  return s;
+}
+
+function actorOf(v: Record<string, unknown>): string | undefined {
+  const a = (v.executionSettings as { actor?: unknown } | undefined)?.actor;
+  return typeof a === 'string' && a ? a : undefined;
+}
+
+function withActor(v: Record<string, unknown>, actor: string): Record<string, unknown> {
+  const out = structuredClone(v);
+  out.executionSettings = { ...((out.executionSettings as Record<string, unknown> | undefined) ?? {}), actor };
+  return out;
+}
+
+/** The server refused the user the alert runs as: it is not a service user, or not one the caller may use. */
+function isActorRefused(e: unknown): boolean {
+  if (!(e instanceof SettingsApiError) || e.status !== 400) return false;
+  try {
+    const j = JSON.parse(e.body) as { error?: { constraintViolations?: Array<{ path?: string; message?: string }> } };
+    return (j.error?.constraintViolations ?? []).some(
+      (v) => /executionSettings\/actor$/.test(v.path ?? '') && /not a valid service user/i.test(v.message ?? ''),
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Every column a run reports: record keys and the result type metadata. */
@@ -304,26 +361,65 @@ export async function runPublishGates(input: GateInput, ctx: GateCtx): Promise<G
     return skip('the alert has no query input', errText(e));
   }
 
-  if (publishedPartsEqual(value, newValue)) {
+  if (hasPublishedValue(value, newValue)) {
     out.result = 'recorded';
     out.gate = 'already published, recorded only';
-    out.reasons = ['already published: the live alert already has the query and event fields a publish would write, so it is recorded, not written again.', ...notes];
+    out.reasons = ['already published: the live alert already has the query, event fields and query offset a publish would write, so it is recorded, not written again.', ...notes];
     return out;
+  }
+  const offsetBefore = queryOffsetOf(value);
+  const offsetAfter = queryOffsetOf(newValue);
+  if (offsetAfter !== undefined && offsetAfter !== offsetBefore) {
+    out.diff.offset = offsetBefore === undefined ? { after: offsetAfter } : { before: offsetBefore, after: offsetAfter };
+    notes.push(
+      `waits ${offsetAfter} minutes for late data (query offset; it had ${offsetBefore === undefined ? 'none' : `${offsetBefore} minutes`}): data from the new AWS integration reaches Davis about 5 minutes later than classic did, and without the wait a short window, such as 3 bad minutes out of 5, never fills.`,
+    );
   }
   if (input.alreadyRunsApproved) {
     const queryChanges = liveQuery.trim() !== finalQuery.trim();
     notes.unshift(
       queryChanges
         ? 'the live alert already runs the approved query; this publish adds only what the entity binding and event fields need, and updates the event fields.'
-        : 'event-field-only update: the live alert already runs the approved query; this publish changes its event fields only.',
+        : publishedPartsEqual(value, newValue)
+          ? 'query-offset-only update: the live alert already runs the approved query with these event fields; this publish sets its query offset only.'
+          : 'event-field-only update: the live alert already runs the approved query; this publish changes its event fields only.',
     );
   }
 
+  const validate = (v: Record<string, unknown>) =>
+    ctx.validate(input.objectId, { value: v, updateToken: input.live.updateToken, schemaVersion: input.live.schemaVersion });
   try {
-    await ctx.validate(input.objectId, { value: newValue, updateToken: input.live.updateToken, schemaVersion: input.live.schemaVersion });
+    await validate(newValue);
   } catch (e) {
     if (isAuthFailure(e)) throw e;
-    return skip('server validation failed', `server validation failed: ${errText(e)}`, newValue);
+    const actor = actorOf(newValue);
+    const fallback = ctx.fallbackActor;
+    if (!isActorRefused(e) || (fallback && fallback === actor)) {
+      return skip('server validation failed', `server validation failed: ${errText(e)}`, newValue);
+    }
+    if (!fallback) {
+      return skip(
+        'runs as a person',
+        `server validation failed: ${errText(e)}. The alert runs as ${actor ?? 'a user'}, not a service user, and no fallback service user is set to run it as instead.`,
+        newValue,
+      );
+    }
+    const switched = withActor(newValue, fallback);
+    try {
+      await validate(switched);
+    } catch (e2) {
+      if (isAuthFailure(e2)) throw e2;
+      return skip(
+        'server validation failed',
+        `server validation failed: as ${actor ?? 'its own user'}, ${errText(e)}; as the fallback service user ${fallback}, ${errText(e2)}`,
+        switched,
+      );
+    }
+    newValue = switched;
+    out.diff.actor = { before: actor ?? '', after: fallback };
+    notes.unshift(
+      `runs as the service user ${fallback} from now on, instead of ${actor ?? 'its own user'}: Dynatrace lets the app save an alert only when it runs as a service user. Its query now reads data with that service user's access.`,
+    );
   }
 
   out.result = 'ready';

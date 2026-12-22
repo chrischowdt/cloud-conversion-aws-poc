@@ -48,9 +48,11 @@ import { dirname, join } from 'node:path';
 import {
   assertAllowedEnv,
   commandToRecord,
+  hasPublishedValue,
   isAuthFailure,
   publishedPartsDiff,
   publishedPartsEqual,
+  queryOffsetOf,
   restoreValue,
   rollbackDecision,
   type PublishedTarget,
@@ -258,7 +260,7 @@ async function rollbackOne(t: PublishedTarget, ctx: Ctx): Promise<{ item: Rollba
         isAuthFailure(e2) ? e2 : undefined,
       );
     }
-    if (!publishedPartsEqual(after.value ?? {}, restore)) return end('skipped', [`not rolled back: ${noAnswer} and a re-read shows it did not land.`]);
+    if (!hasPublishedValue(after.value ?? {}, restore)) return end('skipped', [`not rolled back: ${noAnswer} and a re-read shows it did not land.`]);
     notes.push(`${noAnswer}, but a re-read shows it landed.`);
     stored = after.value ?? {};
     checked = true;
@@ -271,7 +273,7 @@ async function rollbackOne(t: PublishedTarget, ctx: Ctx): Promise<{ item: Rollba
     try {
       const after = await ctx.settings.getObject(id);
       stored = after.value ?? {};
-      const parts = publishedPartsDiff(stored, restore);
+      const parts = [...publishedPartsDiff(stored, restore), ...(queryOffsetOf(stored) !== queryOffsetOf(restore) ? ['query offset'] : [])];
       if (parts.length) {
         notes.push(`the re-read after the write does not show the restored ${parts.join(' and ')}: the stored value differs from what was written. Check the alert.`);
       }

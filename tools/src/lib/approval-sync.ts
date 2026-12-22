@@ -7,6 +7,10 @@
  * alert's decision onto its card's Status line plus one sync line:
  *
  *   _Synced from the tracker 2026-11-24: Ready To Publish; override …; owner change reviewed <iso>; query <hash>_
+ *   **Tracker notes:** <the row's notes, if any>
+ *
+ * The notes line only informs the app's operators (reviewerNotes); it never
+ * counts toward approval.
  *
  * The app counts an alert as approved only when the Status line equals the sync
  * line's decision, that decision is Ready To Publish, and the tile's query still
@@ -92,6 +96,37 @@ export interface SheetDecision {
   decision?: string;
   override?: string;
   reviewer?: string;
+  /** The row's `notes` cell, copied onto the card for the release app. */
+  notes?: string;
+}
+
+const NOTES_PREFIX = '**Tracker notes:** ';
+const isNotesLine = (l: string): boolean => l.startsWith(NOTES_PREFIX);
+
+/**
+ * The card line carrying the sheet's notes: one line, the cell's lines joined
+ * with " / ". `**` is dropped so a note can't fake the card's Status or Notes
+ * marks. Undefined for a blank cell.
+ */
+export function formatNotesLine(raw: string | undefined): string | undefined {
+  const text = (raw ?? '')
+    .split(/\r?\n/)
+    .map((l) => l.replaceAll('**', '').trim())
+    .filter(Boolean)
+    .join(' / ');
+  return text ? `${NOTES_PREFIX}${text}` : undefined;
+}
+
+/** What the release app shows as reviewer notes: the synced sheet notes, then anything typed in the card's Notes section. */
+export function reviewerNotes(cardMarkdown: string): string | undefined {
+  const synced = cardMarkdown.split('\n').find(isNotesLine)?.slice(NOTES_PREFIX.length).trim();
+  const typed = parseReviewCard(cardMarkdown)
+    .notes.split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(' / ');
+  const all = [synced, typed].filter((n): n is string => !!n);
+  return all.length ? all.join(' / ') : undefined;
 }
 
 export type CardSyncPlan =
@@ -142,12 +177,14 @@ export function planCardSync(
   if (kept) stamp.override = kept.text;
   if (kept?.ownerChangeReviewed) stamp.ownerChangeReviewedAt = previous?.ownerChangeReviewedAt ?? ctx.nowIso;
 
-  if (previous && ours && card.status === decision && sameStamp(previous, stamp)) return { action: 'unchanged' };
+  const notesLine = formatNotesLine(sheet?.notes);
+  const sameNotes = cardMarkdown.split('\n').find(isNotesLine) === notesLine;
+  if (previous && ours && card.status === decision && sameStamp(previous, stamp) && sameNotes) return { action: 'unchanged' };
 
-  const lines = cardMarkdown.split('\n').filter((l) => !isSyncLine(l));
+  const lines = cardMarkdown.split('\n').filter((l) => !isSyncLine(l) && !isNotesLine(l));
   const statusIdx = lines.findIndex((l) => l.includes(REVIEW_STATUS_MARK));
   if (statusIdx < 0) return { action: 'hand-edited', cardStatus: '(no Status line)' };
-  lines.splice(statusIdx, 1, `${REVIEW_STATUS_MARK} ${decision}`, formatSyncLine(stamp));
+  lines.splice(statusIdx, 1, `${REVIEW_STATUS_MARK} ${decision}`, formatSyncLine(stamp), ...(notesLine ? [notesLine] : []));
   return { action: 'write', markdown: lines.join('\n'), stamp, notes };
 }
 

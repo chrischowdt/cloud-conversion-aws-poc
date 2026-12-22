@@ -46,6 +46,20 @@ describe('rollbackAlert', () => {
     assert.equal(put.body.updateToken, 'tok-live');
   });
 
+  it('takes away the query offset the publish added; keeps one the owner set since', async () => {
+    const published = await publishedWorld();
+    const after = { ...detectorValue(APPROVED), executionSettings: { queryOffset: 10 } };
+    published.live.get(ID)!.value = structuredClone(after);
+    published.audit[0]!.after = JSON.stringify(after);
+    assert.deepEqual(await rollbackAlert('batch-07', ID, ctxOf(published)), { result: 'rolled-back' });
+    assert.deepEqual(published.live.get(ID)!.value.executionSettings, {});
+
+    const owner = await publishedWorld();
+    owner.live.get(ID)!.value = { ...detectorValue(APPROVED), executionSettings: { queryOffset: 20 } };
+    assert.deepEqual(await rollbackAlert('batch-07', ID, ctxOf(owner)), { result: 'rolled-back' });
+    assert.deepEqual(owner.live.get(ID)!.value.executionSettings, { queryOffset: 20 });
+  });
+
   it('rollback right after publish with no audit entry yet says to try again', async () => {
     const w = await publishedWorld();
     w.audit = [];
@@ -87,7 +101,11 @@ describe('alertHealth', () => {
       }
       if (q.startsWith('fetch dt.davis.events')) return [{ 'dt.settings.object_id': ID, entity: 'E-1', events: '5', longestMinutes: '3' }];
       if (q.includes('ANOMALY_DETECTOR_STATUS_EVENT')) {
-        return [{ 'dt.settings.object_id': ID, 'davis.anomaly_detector.status': 'ERROR', 'davis.anomaly_detector.message': 'timeout', n: '2' }];
+        // A lasting timeout (12 failed runs) and a one-off warning.
+        return [
+          { 'dt.settings.object_id': ID, 'davis.anomaly_detector.status': 'ERROR', 'davis.anomaly_detector.message': 'timeout', n: '12' },
+          { 'dt.settings.object_id': ID, 'davis.anomaly_detector.status': 'WARNING', 'davis.anomaly_detector.message': 'slow', n: '1' },
+        ];
       }
       return [];
     };
@@ -99,9 +117,26 @@ describe('alertHealth', () => {
     assert.equal(h.entitiesSince, 2);
     assert.equal(h.longestOpenMinutes, 42);
     assert.equal(h.maxEventsOneEntity, 10);
-    assert.deepEqual(h.statusProblems, [{ status: 'ERROR', message: 'timeout', count: 2 }]);
+    assert.deepEqual(h.statusProblems, [{ status: 'ERROR', message: 'timeout', count: 12 }]);
+    assert.equal(h.oneOffProblems, 1);
+    assert.equal(h.statusWindowHours, 24);
     assert.deepEqual(h.flags, ['noisy', 'errors']);
     // The window before publishing has the same length, ending at the publish.
     assert.ok(seen.some((q) => q.includes('from:"2026-11-22T12:00:00.000Z", to:"2026-11-23T12:00:00.000Z"')));
+    // Published 24 hours ago: the run status is read since publishing.
+    assert.ok(seen.some((q) => q.startsWith(`fetch dt.system.events, from:"${PUBLISHED_AT}"`)));
+  });
+
+  it('run status covers only the last 24 hours of an older release', async () => {
+    const w = await publishedWorld();
+    const seen: string[] = [];
+    w.rows = (q) => (seen.push(q), []);
+    const ctx = ctxOf(w);
+    const later = { ...ctx, now: () => new Date(Date.parse(PUBLISHED_AT) + 72 * 36e5) };
+    const h = await alertHealth('batch-07', ID, later);
+    assert.equal(h.hoursSince, 72);
+    assert.equal(h.statusWindowHours, 24);
+    assert.ok(seen.some((q) => q.startsWith('fetch dt.system.events, from:"2026-11-25T12:00:00.000Z"')));
+    assert.deepEqual(h.statusProblems, []);
   });
 });

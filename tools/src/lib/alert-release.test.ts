@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { batchSummaries, listBatches, loadBatch, setBatchOwner, settingsUrl } from './alert-release.ts';
+import { queryHash } from './approval-sync.ts';
 import {
   APP,
   APPROVED,
@@ -69,7 +70,7 @@ describe('loadBatch states', () => {
           'a-owner': ready,
           'a-signedoff': { decision: 'Ready To Publish', override: 'Owner change reviewed' },
           'a-rolled': ready,
-          'a-ready': ready,
+          'a-ready': { decision: 'Ready To Publish', notes: 'Raised the threshold to 5\nchecked 3 tiles' },
         }),
       },
     });
@@ -115,12 +116,32 @@ describe('loadBatch states', () => {
     assert.ok(owner.settingsUrl.startsWith(BASE));
   });
 
+  it("carries the reviewer's notes from the card", async () => {
+    const view = await loadBatch('batch-07', ctxOf(await setup()));
+    assert.equal(view.alerts.find((a) => a.objectId === 'a-ready')!.notes, 'Raised the threshold to 5 / checked 3 tiles');
+    assert.equal(view.alerts.find((a) => a.objectId === 'a-pub')!.notes, undefined);
+  });
+
   it('state comes from the live alert when the release log is empty', async () => {
     const w = await setup();
     w.log = [];
     const view = await loadBatch('batch-07', ctxOf(w));
     assert.equal(view.alerts.find((a) => a.objectId === 'a-pubaudit')!.state, 'published');
     assert.equal(view.alerts.find((a) => a.objectId === 'a-rolled')!.state, 'ready', 'rolled back by the app, classic again: ready to publish');
+  });
+
+  it("a check's recorded entry with no hash doesn't hide the publish logged before it", async () => {
+    // BSY, 2026-12-22: published by the app, then a check logged "recorded"
+    // without a query hash. Only the log can prove it here: no audit row.
+    const w = await setup();
+    const published = `${APPROVED}\n| fieldsAdd x = 1`;
+    w.audit = w.audit.filter((r) => r.oid !== 'a-pubaudit');
+    w.log = [
+      entry('published', '2026-11-20T10:00:00Z', 'a-pubaudit', { queryHash: await queryHash(published) }),
+      entry('recorded', '2026-11-20T10:01:00Z', 'a-pubaudit'),
+    ];
+    const view = await loadBatch('batch-07', ctxOf(w));
+    assert.equal(view.alerts.find((a) => a.objectId === 'a-pubaudit')!.state, 'published');
   });
 
   it('in progress by another operator within 30 minutes', async () => {

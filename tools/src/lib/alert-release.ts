@@ -12,10 +12,19 @@
  * writes from the audit log, who-clicked from the release log.
  */
 
-import { approvalFromCard, headerSyncedAt, queryHash, type Approval } from './approval-sync.ts';
+import { approvalFromCard, headerSyncedAt, queryHash, reviewerNotes, type Approval } from './approval-sync.ts';
 import { auditEventsQuery, ownerDrift, parseAuditRecords, rollbackSource, type AuditEvent } from './audit-drift.ts';
-import { detectorValuesEqual, findApprovedTile, isAuthFailure, publishedPartsDiff, publishedPartsEqual, restoreValue } from './detector-publish.ts';
-import { eventsQuery, healthFlags, statusQuery, type AlertHealth, type HealthFlag } from './health-flags.ts';
+import {
+  detectorValuesEqual,
+  findApprovedTile,
+  hasPublishedValue,
+  isAuthFailure,
+  publishedPartsDiff,
+  publishedPartsEqual,
+  queryOffsetOf,
+  restoreValue,
+} from './detector-publish.ts';
+import { STATUS_WINDOW_HOURS, eventsQuery, healthFlags, runStatus, statusQuery, type AlertHealth, type HealthFlag } from './health-flags.ts';
 import { isEffectivelyEmpty, parseReviewQuery } from './detector-notebook-read.ts';
 import { detectorQuery } from './detector-value.ts';
 import { errText, runPublishGates, type GateOutcome } from './detector-gates.ts';
@@ -56,6 +65,8 @@ export interface ReleaseCtx {
   now: () => Date;
   /** Per-call budget for a check, under the runtime's 120 s. Default 100 s. */
   deadlineMs?: number;
+  /** The service user an alert that runs as a person is switched to (GateCtx.fallbackActor). */
+  fallbackActor?: string;
 }
 
 export interface BatchRef {
@@ -76,6 +87,8 @@ export interface AlertRow {
   lastAction?: ReleaseEntry;
   settingsUrl: string;
   cardUrl: string;
+  /** The reviewer's notes: the sheet's, as the sync copied them, then any typed in the card. */
+  notes?: string;
 }
 
 export interface BatchView {
@@ -177,8 +190,11 @@ export function ownerChangeReason(at: string, by?: string): string {
 }
 
 /** One card's approval and tile query, by alert id. */
-export async function cardsOf(sections: Section[], objectIds: string[]): Promise<Map<string, { approval: Approval; approved?: string; title?: string }>> {
-  const out = new Map<string, { approval: Approval; approved?: string; title?: string }>();
+export async function cardsOf(
+  sections: Section[],
+  objectIds: string[],
+): Promise<Map<string, { approval: Approval; approved?: string; title?: string; notes?: string }>> {
+  const out = new Map<string, { approval: Approval; approved?: string; title?: string; notes?: string }>();
   for (const id of objectIds) {
     const card = sections.find((s) => s.id === `review-${id}`)?.markdown ?? '';
     const tile = findApprovedTile(sections, id);
@@ -186,7 +202,7 @@ export async function cardsOf(sections: Section[], objectIds: string[]): Promise
     const approval = approvalFromCard(card, await queryHash(approved ?? ''));
     const md = sections.find((s) => s.id === `md-${id}`)?.markdown ?? '';
     const title = /—\s*(.+)$/m.exec(md.split('\n')[0] ?? '')?.[1]?.trim();
-    out.set(id, { approval, approved, title });
+    out.set(id, { approval, approved, title, notes: reviewerNotes(card) });
   }
   return out;
 }
@@ -243,9 +259,14 @@ export async function loadBatch(batch: string, ctx: ReleaseCtx): Promise<BatchVi
       cardUrl: cardUrl(ctx.baseUrl, ref.notebookId, id),
     };
     if (lastAction) row.lastAction = lastAction;
+    if (card.notes) row.notes = card.notes;
 
     const liveQuery = live ? queryOf(live) : undefined;
-    const lastDecisive = [...mine].reverse().find((e) => e.action === 'published' || e.action === 'recorded' || e.action === 'rollback');
+    // A publish entry without a hash proves nothing about the live query (a
+    // check's "recorded" logged none until 2026-12-22), so it can't hide the one before it.
+    const lastDecisive = [...mine]
+      .reverse()
+      .find((e) => e.action === 'rollback' || ((e.action === 'published' || e.action === 'recorded') && e.queryHash !== undefined));
     const loggedPublishIsLive =
       !!liveQuery && (lastDecisive?.action === 'published' || lastDecisive?.action === 'recorded') && lastDecisive.queryHash === (await queryHash(liveQuery));
 
@@ -480,9 +501,9 @@ export async function checkAlert(batch: string, objectId: string, ctx: ReleaseCt
 
 async function checkInner(batch: string, objectId: string, ctx: ReleaseCtx, state: { cancelled: boolean }): Promise<CheckResult> {
   let title = objectId;
-  const finish = async (action: 'checked' | 'recorded' | 'skipped', out: CheckResult): Promise<CheckResult> => {
+  const finish = async (action: 'checked' | 'recorded' | 'skipped', out: CheckResult, hash?: string): Promise<CheckResult> => {
     if (state.cancelled) return out;
-    await logEntry(ctx, action, { batch, objectId, title, reason: action === 'skipped' ? out.reasons[0] : undefined });
+    await logEntry(ctx, action, { batch, objectId, title, reason: action === 'skipped' ? out.reasons[0] : undefined, queryHash: hash });
     return out;
   };
   const skip = (gate: string, reason: string) => finish('skipped', { result: 'skipped', gate, reasons: [reason] });
@@ -530,10 +551,16 @@ async function checkInner(batch: string, objectId: string, ctx: ReleaseCtx, stat
         alreadyRunsApproved,
         notes: [],
       },
-      { run: (q, w) => ctx.dql(q, w), validate: (id, body) => ctx.settings.putObject(id, body, { validateOnly: true }) },
+      {
+        run: (q, w) => ctx.dql(q, w),
+        validate: (id, body) => ctx.settings.putObject(id, body, { validateOnly: true }),
+        ...(ctx.fallbackActor ? { fallbackActor: ctx.fallbackActor } : {}),
+      },
     );
     if (gates.result === 'skipped') return finish('skipped', { result: 'skipped', gate: gates.gate, reasons: gates.reasons });
-    if (gates.result === 'recorded') return finish('recorded', { result: 'recorded', gate: gates.gate, reasons: gates.reasons });
+    // Recorded means the live alert already carries the published value, so its
+    // query's hash is what the batch page compares a logged publish against.
+    if (gates.result === 'recorded') return finish('recorded', { result: 'recorded', gate: gates.gate, reasons: gates.reasons }, await queryHash(liveQuery));
 
     const plan: PublishPlan = { objectId, batch, title, liveValue: value, value: gates.value!, finalQuery: gates.finalQuery ?? approved };
     if (schemaVersion) plan.schemaVersion = schemaVersion;
@@ -589,7 +616,7 @@ export async function publishAlert(signed: unknown, ctx: ReleaseCtx): Promise<Pu
   }
   const liveValue = live.value ?? {};
   if (!detectorValuesEqual(liveValue, plan.liveValue)) {
-    if (publishedPartsEqual(liveValue, plan.value)) return done('recorded');
+    if (hasPublishedValue(liveValue, plan.value)) return done('recorded');
     return skip('the alert changed since the check; check it again');
   }
 
@@ -608,7 +635,7 @@ export async function publishAlert(signed: unknown, ctx: ReleaseCtx): Promise<Pu
     } catch {
       reread = undefined;
     }
-    if (reread && publishedPartsEqual(reread, plan.value)) return done('published', "the write's answer was lost; confirmed by re-reading");
+    if (reread && hasPublishedValue(reread, plan.value)) return done('published', "the write's answer was lost; confirmed by re-reading");
     return fail(`the write failed (${errText(e)}); not retried — re-read the alert before trying again`);
   }
 
@@ -618,8 +645,9 @@ export async function publishAlert(signed: unknown, ctx: ReleaseCtx): Promise<Pu
   } catch (e) {
     return done('published', `written, but the re-read to confirm it failed (${errText(e)})`);
   }
-  if (!publishedPartsEqual(stored, plan.value)) {
-    return fail(`the stored value differs from what was written (${publishedPartsDiff(stored, plan.value).join(', ')}); check the alert`);
+  if (!hasPublishedValue(stored, plan.value)) {
+    const parts = [...publishedPartsDiff(stored, plan.value), ...(queryOffsetOf(stored) !== queryOffsetOf(plan.value) ? ['query offset'] : [])];
+    return fail(`the stored value differs from what was written (${parts.join(', ')}); check the alert`);
   }
   return done('published');
 }
@@ -687,14 +715,15 @@ export async function rollbackAlert(batch: string, objectId: string, ctx: Releas
     } catch {
       reread = undefined;
     }
-    if (!(reread && publishedPartsEqual(reread, source.before))) {
+    if (!(reread && hasPublishedValue(reread, value))) {
       return fail(`the write failed (${errText(e)}); not retried — re-read the alert before trying again`);
     }
   }
 
   const stored = (await ctx.settings.getObject(objectId)).value ?? {};
-  if (!publishedPartsEqual(stored, source.before)) {
-    return fail(`the stored value differs from the pre-publish one (${publishedPartsDiff(stored, source.before).join(', ')}); check the alert`);
+  if (!hasPublishedValue(stored, value)) {
+    const parts = [...publishedPartsDiff(stored, value), ...(queryOffsetOf(stored) !== queryOffsetOf(value) ? ['query offset'] : [])];
+    return fail(`the stored value differs from the pre-publish one (${parts.join(', ')}); check the alert`);
   }
   const logWarning = await logEntry(ctx, 'rollback', { batch, objectId, title });
   return logWarning ? { result: 'rolled-back', warning: `rolled back, but ${logWarning}` } : { result: 'rolled-back' };
@@ -707,7 +736,8 @@ const num = (v: unknown): number => {
 
 /**
  * Events since the app published the alert against the same length of time
- * before, its affected entities, and its run errors, with the noise flags.
+ * before, its affected entities, and the run problems that kept coming back in
+ * the last 24 hours (or since publishing), with the flags.
  */
 export async function alertHealth(batch: string, objectId: string, ctx: ReleaseCtx): Promise<AlertHealth & { flags: HealthFlag[] }> {
   const ref = await batchRef(batch, ctx);
@@ -723,7 +753,8 @@ export async function alertHealth(batch: string, objectId: string, ctx: ReleaseC
   const iso = (ms: number) => new Date(ms).toISOString();
   const since = (await ctx.dql(eventsQuery([objectId], iso(pubMs), iso(now.getTime())))).records;
   const before = (await ctx.dql(eventsQuery([objectId], iso(pubMs - span), iso(pubMs)))).records;
-  const status = (await ctx.dql(statusQuery([objectId], iso(pubMs)))).records;
+  const statusFrom = Math.max(pubMs, now.getTime() - STATUS_WINDOW_HOURS * 36e5);
+  const status = (await ctx.dql(statusQuery([objectId], iso(statusFrom)))).records;
 
   const h: AlertHealth = {
     objectId,
@@ -734,11 +765,8 @@ export async function alertHealth(batch: string, objectId: string, ctx: ReleaseC
     entitiesSince: since.filter((r) => r['entity'] !== null && r['entity'] !== undefined && r['entity'] !== '').length,
     longestOpenMinutes: since.reduce((m, r) => Math.max(m, num(r['longestMinutes'])), 0),
     maxEventsOneEntity: since.reduce((m, r) => Math.max(m, num(r['events'])), 0),
-    statusProblems: status.map((r) => ({
-      status: String(r['davis.anomaly_detector.status'] ?? ''),
-      message: String(r['davis.anomaly_detector.message'] ?? ''),
-      count: num(r['n']),
-    })),
+    ...runStatus(status),
+    statusWindowHours: Math.round(((now.getTime() - statusFrom) / 36e5) * 10) / 10,
   };
   return { ...h, flags: healthFlags(h, ctx.thresholds) };
 }

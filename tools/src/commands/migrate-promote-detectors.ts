@@ -81,8 +81,10 @@ import {
   diffOutsidePublishedParts,
   driftOf,
   findApprovedTile,
+  hasPublishedValue,
   isAuthFailure,
   publishedPartsEqual,
+  queryOffsetOf,
   selectForPublish,
   stagedQueriesOf,
   whyNotSelected,
@@ -707,7 +709,7 @@ async function applyOne(o: Outcome, deps: ResolvedDeps): Promise<unknown> {
       );
       return isAuthFailure(e2) ? e2 : undefined;
     }
-    if (!publishedPartsEqual(after.value ?? {}, payload.value)) {
+    if (!hasPublishedValue(after.value ?? {}, payload.value)) {
       await dropPending();
       return skip('apply: the write failed', `not written: ${noAnswer} and a re-read shows it did not land.`);
     }
@@ -723,8 +725,13 @@ async function applyOne(o: Outcome, deps: ResolvedDeps): Promise<unknown> {
     try {
       const after = await deps.settings.getObject(id);
       stored = after.value ?? {};
-      if (!publishedPartsEqual(stored, payload.value)) {
-        const part = detectorQuery(stored) !== detectorQuery(payload.value) ? 'query' : 'event fields';
+      if (!hasPublishedValue(stored, payload.value)) {
+        const part =
+          detectorQuery(stored) !== detectorQuery(payload.value)
+            ? 'query'
+            : publishedPartsEqual(stored, payload.value) && queryOffsetOf(stored) !== queryOffsetOf(payload.value)
+              ? 'query offset'
+              : 'event fields';
         notes.push(`the re-read after the write does not show the published ${part}: the stored value differs from what was written. Check the alert.`);
       }
     } catch (e) {
@@ -785,7 +792,7 @@ async function applyOne(o: Outcome, deps: ResolvedDeps): Promise<unknown> {
 async function takeSnapshot(promoteDir: string, id: string, title: string, live: Record<string, unknown>, now: Date): Promise<{ note?: string } | { error: string }> {
   const prePath = recordPath(promoteDir, 'pre', id);
   const existing = await readPromoteRecord(promoteDir, 'pre', id);
-  if (existing.kind === 'ok' && publishedPartsEqual(live, existing.record.value)) return {};
+  if (existing.kind === 'ok' && hasPublishedValue(live, existing.record.value)) return {};
   let note: string | undefined;
   if (existing.kind !== 'missing') {
     let movedTo: string;

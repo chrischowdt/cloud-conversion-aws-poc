@@ -17,8 +17,13 @@ import {
   diffOutsidePublishedParts,
   driftOf,
   findApprovedTile,
+  hasPublishedValue,
   isAuthFailure,
   mapEventFields,
+  NEW_DATA_QUERY_OFFSET,
+  queryOffsetOf,
+  readsAwsMetrics,
+  withQueryOffset,
   parseBatches,
   parseLimit,
   publishedPartsDiff,
@@ -888,6 +893,99 @@ describe('buildPublishValue', () => {
     const live = liveDetector();
     (live.analyzer as { input: unknown[] }).input = [{ key: 'threshold', value: '5' }];
     assert.throws(() => buildPublishValue(live, 'Q', []), /query/);
+  });
+});
+
+describe('query offset on publish', () => {
+  const AWS = 'timeseries x=avg(cloud.aws.sqs.NumberOfMessagesReceived.By.QueueName)';
+  const offsetOf = (v: Record<string, unknown>) => (v.executionSettings as { queryOffset?: number }).queryOffset;
+
+  it('gives an alert on AWS metrics a 10-minute offset, keeping the rest of executionSettings', () => {
+    assert.equal(NEW_DATA_QUERY_OFFSET, 10);
+    const out = buildPublishValue(liveDetector(), AWS, []);
+    assert.deepEqual(out.executionSettings, { actor: 'actor-1', queryOffset: 10 });
+  });
+
+  it('raises a lower offset and keeps a higher one', () => {
+    const low = liveDetector();
+    low.executionSettings = { actor: 'actor-1', queryOffset: 3 };
+    assert.equal(offsetOf(buildPublishValue(low, AWS, [])), 10);
+    const high = liveDetector();
+    high.executionSettings = { actor: 'actor-1', queryOffset: 15 };
+    assert.equal(offsetOf(buildPublishValue(high, AWS, [])), 15);
+  });
+
+  it('leaves a query that reads no AWS metric alone', () => {
+    const out = buildPublishValue(liveDetector(), 'fetch logs | summarize n = count()', []);
+    assert.deepEqual(out.executionSettings, { actor: 'actor-1' });
+  });
+
+  it('adds executionSettings when the alert had none, and never mutates its input', () => {
+    const live = liveDetector();
+    delete live.executionSettings;
+    assert.deepEqual(withQueryOffset(live, 10).executionSettings, { queryOffset: 10 });
+    assert.equal(live.executionSettings, undefined);
+  });
+
+  it('reads a missing, null or zero offset as none', () => {
+    assert.equal(queryOffsetOf(liveDetector()), undefined);
+    assert.equal(queryOffsetOf({ executionSettings: { queryOffset: null } }), undefined);
+    assert.equal(queryOffsetOf({ executionSettings: { queryOffset: 0 } }), undefined);
+    assert.equal(queryOffsetOf({ executionSettings: { queryOffset: 7 } }), 7);
+    assert.equal(queryOffsetOf(undefined), undefined);
+  });
+
+  it('readsAwsMetrics: any cloud.aws. key', () => {
+    assert.equal(readsAwsMetrics(AWS), true);
+    assert.equal(readsAwsMetrics('timeseries avg(cloud.aws.rds.cpu_utilization)'), true);
+    assert.equal(readsAwsMetrics('fetch logs'), false);
+  });
+
+  it('hasPublishedValue: an alert missing only the offset is not published yet', () => {
+    const planned = buildPublishValue(liveDetector(), AWS, [{ key: 'a', value: 'b' }]);
+    const live = structuredClone(planned);
+    delete (live.executionSettings as { queryOffset?: number }).queryOffset;
+    assert.equal(publishedPartsEqual(live, planned), true);
+    assert.equal(hasPublishedValue(live, planned), false);
+    assert.equal(hasPublishedValue(planned, planned), true);
+  });
+
+  describe('restoreValue', () => {
+    function published(offset?: number): Record<string, unknown> {
+      const v = publishedDetector();
+      (v.analyzer as { input: Inputs }).input[0]!.value = AWS;
+      v.executionSettings = offset === undefined ? { actor: 'actor-1' } : { actor: 'actor-1', queryOffset: offset };
+      return v;
+    }
+    function snapshot(offset?: number): Record<string, unknown> {
+      const v = liveDetector();
+      if (offset !== undefined) v.executionSettings = { actor: 'actor-1', queryOffset: offset };
+      return v;
+    }
+
+    it('removes the offset a publish added', () => {
+      assert.deepEqual(restoreValue(published(10), snapshot()).executionSettings, { actor: 'actor-1' });
+    });
+
+    it('puts back a lower offset the publish raised', () => {
+      assert.equal(offsetOf(restoreValue(published(10), snapshot(3))), 3);
+    });
+
+    it('keeps an offset the owner set since publishing', () => {
+      assert.equal(offsetOf(restoreValue(published(20), snapshot())), 20);
+      assert.equal(offsetOf(restoreValue(published(5), snapshot(3))), 5);
+    });
+
+    it('keeps an offset the publish did not change (it was already 10 or more)', () => {
+      assert.equal(offsetOf(restoreValue(published(10), snapshot(10))), 10);
+      assert.equal(offsetOf(restoreValue(published(15), snapshot(15))), 15);
+    });
+
+    it('leaves the offset alone when the query rolled back reads no AWS metric', () => {
+      const live = published(10);
+      (live.analyzer as { input: Inputs }).input[0]!.value = 'fetch logs';
+      assert.equal(offsetOf(restoreValue(live, snapshot())), 10);
+    });
   });
 });
 

@@ -50,6 +50,7 @@ import { runSyncApprovals } from './commands/sync-alert-approvals.ts';
 import { RECONCILE_DEFAULT_SINCE, runReconcileReleases } from './commands/reconcile-alert-releases.ts';
 import { runVerifyDetectors } from './commands/migrate-verify-detectors.ts';
 import { runRollbackDetectors } from './commands/migrate-rollback-detectors.ts';
+import { runOffsetDetectors } from './commands/migrate-offset-detectors.ts';
 import { parseBatches, parseIds, parseLimit } from './lib/detector-publish.ts';
 import { runMigrateMergeDrift } from './commands/migrate-merge-drift.ts';
 import { runDiscoverManagementZones } from './commands/discover-management-zones.ts';
@@ -286,6 +287,15 @@ COMMANDS
                     to a fresh read; sheet: rolled-back + Needs Review. Stops at the
                     first HTTP 401/403. Flags: --ids or --batches (one required),
                     --force (needs --ids), --tracker, --apply, --allow-env.
+  migrate-offset-detectors
+                    Alert lane: give alerts published before 2026-12-15 the
+                    10-minute query offset a publish now sets (new AWS data
+                    reaches Davis ~5 min later than classic). Changes only
+                    executionSettings.queryOffset, only on alerts that read AWS
+                    metrics and wait less. PREPARE (default) writes a report;
+                    --apply --allow-env <env-id> writes one at a time, locked to
+                    a fresh read, snapshot first. No sheet write. Flags: --ids
+                    (required), --apply, --allow-env.
   migrate-pull     Fetch the human-fixed review copies (Document API) into
                     migration/reviewed/ and mark rows in-review. Needs the admin
                     token. Flags: --ids, --limit, --tracker.
@@ -866,6 +876,21 @@ async function main(): Promise<void> {
         ids: parseIds(args.flags.get('ids')),
         apply: args.flags.get('apply') === true,
         force: args.flags.get('force') === true,
+        allowEnv: getString(args.flags, 'allow-env'),
+      });
+      return;
+    }
+    case 'migrate-offset-detectors': {
+      // Settings API reads, and writes with --apply: settings:objects:read+write.
+      const { baseUrl, token } = requireBaseAndToken(args.flags);
+      const ids = parseIds(args.flags.get('ids'));
+      if (!ids) throw new Error('--ids is required: name the alerts to change (a comma-separated list).');
+      await runOffsetDetectors({
+        outDir: tenantOut(args.flags, baseUrl),
+        baseUrl,
+        token,
+        ids,
+        apply: args.flags.get('apply') === true,
         allowEnv: getString(args.flags, 'allow-env'),
       });
       return;

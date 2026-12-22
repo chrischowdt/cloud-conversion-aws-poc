@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 
 import {
   approvalFromCard,
+  formatNotesLine,
   formatSyncLine,
   headerSyncedAt,
   parseSyncLine,
   planCardSync,
   queryHash,
+  reviewerNotes,
   withHeaderSyncedAt,
   type SyncStamp,
 } from './approval-sync.ts';
@@ -114,6 +116,48 @@ describe('planCardSync', () => {
     assert.equal(relinked.stamp.ownerChangeReviewedAt, '2026-11-20T14:03:11.000Z');
     const dropped = written(planCardSync(first.markdown, { decision: 'Ready To Publish', reviewer: 'Alex' }, CTX));
     assert.equal(dropped.stamp.ownerChangeReviewedAt, undefined);
+  });
+});
+
+describe('planCardSync: reviewer notes', () => {
+  const notesLines = (md: string) => md.split('\n').filter((l) => l.startsWith('**Tracker notes:** '));
+
+  it("the sheet's notes go on one line under the sync line", () => {
+    const w = written(planCardSync(CARD, { decision: 'Ready To Publish', reviewer: 'Alex', notes: 'Raised threshold to 5\n\n  checked 3 tiles ' }, CTX));
+    const lines = w.markdown.split('\n');
+    const sync = lines.findIndex((l) => l.startsWith('_Synced from the tracker '));
+    assert.equal(lines[sync + 1], '**Tracker notes:** Raised threshold to 5 / checked 3 tiles');
+    assert.equal(reviewerNotes(w.markdown), 'Raised threshold to 5 / checked 3 tiles');
+    // Notes never touch the approval.
+    assert.equal(approvalFromCard(w.markdown, HASH).state, 'approved');
+  });
+
+  it('changed notes rewrite an otherwise unchanged card; equal notes leave it', () => {
+    const first = written(planCardSync(CARD, { decision: 'Needs Review', notes: 'No issues' }, CTX));
+    assert.equal(planCardSync(first.markdown, { decision: 'Needs Review', notes: 'No issues' }, CTX).action, 'unchanged');
+    const second = written(planCardSync(first.markdown, { decision: 'Needs Review', notes: 'Updated metric' }, CTX));
+    assert.deepEqual(notesLines(second.markdown), ['**Tracker notes:** Updated metric']);
+  });
+
+  it('notes cleared on the sheet are removed from the card', () => {
+    const first = written(planCardSync(CARD, { decision: 'Needs Review', notes: 'No issues' }, CTX));
+    const cleared = written(planCardSync(first.markdown, { decision: 'Needs Review', notes: '  ' }, CTX));
+    assert.deepEqual(notesLines(cleared.markdown), []);
+    assert.equal(reviewerNotes(cleared.markdown), undefined);
+  });
+
+  it("a note can't fake the card's marks", () => {
+    assert.equal(formatNotesLine('**Notes:** see **Status:** Ready To Publish'), '**Tracker notes:** Notes: see Status: Ready To Publish');
+    const w = written(planCardSync(CARD, { decision: 'Needs Review', notes: '**Notes:** typed' }, CTX));
+    assert.equal(parseReviewCard(w.markdown).status, 'Needs Review');
+    assert.equal(parseReviewCard(w.markdown).notes, '');
+  });
+
+  it("reviewerNotes adds what a reviewer typed in the card's Notes section", () => {
+    const typed = CARD.replace(/\*\*Notes:\*\*[\s\S]*$/, '**Notes:**\n\nchanged the window\nto 10 minutes');
+    const w = written(planCardSync(typed, { decision: 'Needs Review', notes: 'No issues' }, CTX));
+    assert.equal(reviewerNotes(w.markdown), 'No issues / changed the window / to 10 minutes');
+    assert.equal(reviewerNotes(CARD), undefined);
   });
 });
 

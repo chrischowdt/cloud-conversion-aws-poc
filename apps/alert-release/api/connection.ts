@@ -12,6 +12,7 @@ import type { ReleaseCtx } from '../../../tools/src/lib/alert-release.ts';
 import { DEFAULT_THRESHOLDS } from '../../../tools/src/lib/health-flags.ts';
 import { envIdFromBaseUrl } from '../../../tools/src/lib/env-id.ts';
 import { DAVIS_SERIES_CAP } from '../../../tools/src/lib/detector-binding.ts';
+import { actorFromSetting } from '../../../tools/src/lib/detector-gates.ts';
 import { SettingsClient } from '../../../tools/src/dynatrace/settings.ts';
 import { DqlClient } from '../../../tools/src/dynatrace/dql.ts';
 import { DocumentClient } from '../../../tools/src/dynatrace/document.ts';
@@ -26,6 +27,8 @@ export interface Connection {
   minEvents: number;
   perDayNoBaseline: number;
   entities: number;
+  /** The service user an alert that runs as a person is published to run as; unset, such alerts are skipped. */
+  fallbackActor?: string;
 }
 
 const trimSlash = (u: string): string => u.replace(/\/+$/, '');
@@ -35,7 +38,14 @@ export async function loadConnection(): Promise<Connection> {
   const v = (res.items?.[0]?.value ?? {}) as Partial<Connection>;
   const missing = (['token', 'signingSecret', 'environmentUrl', 'appUserId'] as const).filter((k) => !v[k]);
   if (missing.length) throw new Error(`The app's service user connection setting is missing: ${missing.join(', ')}. Ask the migration team.`);
+  let fallbackActor: string | undefined;
+  try {
+    fallbackActor = actorFromSetting(v.fallbackActor);
+  } catch (e) {
+    throw new Error(`The app's service user connection setting has a bad "Run as, for an alert that runs as a person": ${(e as Error).message}. Ask the migration team.`, { cause: e });
+  }
   return {
+    ...(fallbackActor ? { fallbackActor } : {}),
     token: v.token!,
     signingSecret: v.signingSecret!,
     environmentUrl: trimSlash(v.environmentUrl!),
@@ -79,6 +89,7 @@ export async function loadContext(): Promise<ReleaseCtx> {
     operator: { id: user.id, name: user.name },
     thresholds: { ratio: c.ratio, minEvents: c.minEvents, perDayNoBaseline: c.perDayNoBaseline, entities: c.entities },
     now: () => new Date(),
+    ...(c.fallbackActor ? { fallbackActor: c.fallbackActor } : {}),
   };
 }
 

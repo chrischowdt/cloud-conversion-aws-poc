@@ -747,7 +747,10 @@ describe('runPromoteDetectors: a whole run', () => {
 
     await runPromoteDetectors({ ...r.args, apply: true, allowEnv: 'abc12345' }, r.deps());
 
-    assert.deepEqual(r.store.get('A')!.value, detector(`${APPROVED}\n| fieldsAdd dt.smartscape.aws_sqs_queue.name = getNodeName(dt.smartscape.aws_sqs_queue)`, NEW_PROPS));
+    assert.deepEqual(r.store.get('A')!.value, {
+      ...detector(`${APPROVED}\n| fieldsAdd dt.smartscape.aws_sqs_queue.name = getNodeName(dt.smartscape.aws_sqs_queue)`, NEW_PROPS),
+      executionSettings: { actor: 'actor-1', queryOffset: 10 },
+    });
     const row = (await readRows(r.trackerPath, ALERTS_SHEET)).get('A')!;
     assert.equal(row.status, 'promoted');
     assert.equal(row.decision, 'Published');

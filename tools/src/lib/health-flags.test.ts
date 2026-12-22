@@ -1,11 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { DEFAULT_THRESHOLDS, eventsQuery, healthFlags, statusQuery, type AlertHealth } from './health-flags.ts';
+import { DEFAULT_THRESHOLDS, LASTING_FAILURES, eventsQuery, healthFlags, runStatus, statusQuery, type AlertHealth } from './health-flags.ts';
 
 // What the release app's Health page flags after a release: noisy (many more
-// events than before publishing), storm (many entities), errors (the
-// detector's own run status).
+// events than before publishing), storm (many entities), errors / warnings
+// (the detector's own run status, only when it keeps coming back).
 
 const base: AlertHealth = {
   objectId: 'obj-1',
@@ -17,6 +17,8 @@ const base: AlertHealth = {
   longestOpenMinutes: 0,
   maxEventsOneEntity: 0,
   statusProblems: [],
+  statusWindowHours: 24,
+  oneOffProblems: 0,
 };
 const flags = (h: Partial<AlertHealth>) => healthFlags({ ...base, ...h }, DEFAULT_THRESHOLDS);
 
@@ -46,14 +48,18 @@ describe('healthFlags', () => {
     assert.deepEqual(flags({ entitiesSince: 25 }), []);
   });
 
-  it('ERROR or WARNING is errors; INFO is not', () => {
-    assert.deepEqual(flags({ statusProblems: [{ status: 'ERROR', message: 'timeout', count: 3 }] }), ['errors']);
-    assert.deepEqual(flags({ statusProblems: [{ status: 'WARNING', message: 'slow', count: 1 }] }), ['errors']);
-    assert.deepEqual(flags({ statusProblems: [{ status: 'INFO', message: 'ok', count: 9 }] }), []);
+  it('a lasting ERROR is errors, a lasting WARNING is warnings; INFO is neither', () => {
+    assert.deepEqual(flags({ statusProblems: [{ status: 'ERROR', message: 'timeout', count: 12 }] }), ['errors']);
+    assert.deepEqual(flags({ statusProblems: [{ status: 'WARNING', message: 'slow', count: 30 }] }), ['warnings']);
+    assert.deepEqual(flags({ statusProblems: [{ status: 'INFO', message: 'ok', count: 30 }] }), []);
+  });
+
+  it('one-off problems flag nothing', () => {
+    assert.deepEqual(flags({ oneOffProblems: 12 }), []);
   });
 
   it('flags combine', () => {
-    assert.deepEqual(flags({ eventsSince: 60, eventsBefore: 2, entitiesSince: 40, statusProblems: [{ status: 'ERROR', message: 'x', count: 1 }] }), [
+    assert.deepEqual(flags({ eventsSince: 60, eventsBefore: 2, entitiesSince: 40, statusProblems: [{ status: 'ERROR', message: 'x', count: 15 }] }), [
       'noisy',
       'storm',
       'errors',
@@ -62,6 +68,60 @@ describe('healthFlags', () => {
 
   it('thresholds come from the setting', () => {
     assert.deepEqual(healthFlags({ ...base, eventsSince: 12, eventsBefore: 5 }, { ...DEFAULT_THRESHOLDS, ratio: 2 }), ['noisy']);
+  });
+});
+
+// Status rows as statusQuery returns them: one per status and message.
+const row = (status: string, message: string, n = 1) => ({
+  'dt.settings.object_id': 'obj-1',
+  'davis.anomaly_detector.status': status,
+  'davis.anomaly_detector.message': message,
+  n: String(n),
+});
+
+describe('runStatus', () => {
+  it('needs 10 failed runs of one status', () => {
+    assert.equal(LASTING_FAILURES, 10);
+  });
+
+  // Lower, 2026-12-15: ZScaler EC2 CPU timed out 3 times in a day (of ~1,440
+  // runs) and still showed as Run errors under the first rule. A one-off.
+  it('fewer than 10 failures are one-offs', () => {
+    const r = runStatus([
+      row('ERROR', 'Maximum number of concurrent queries per tenant reached.', 2),
+      row('ERROR', 'Query failed because the response time exceeded 10000 ms.', 7),
+    ]);
+    assert.deepEqual(r, { statusProblems: [], oneOffProblems: 9 });
+  });
+
+  it('10 failures are a lasting problem, counted per message, most first', () => {
+    const r = runStatus([row('ERROR', "couldn't schedule", 3), row('ERROR', 'timeout', 7)]);
+    assert.deepEqual(r, {
+      statusProblems: [
+        { status: 'ERROR', message: 'timeout', count: 7 },
+        { status: 'ERROR', message: "couldn't schedule", count: 3 },
+      ],
+      oneOffProblems: 0,
+    });
+  });
+
+  it('ERROR and WARNING are judged apart', () => {
+    const r = runStatus([row('WARNING', 'model training did not finish', 180), row('ERROR', 'timeout', 9)]);
+    assert.deepEqual(r, {
+      statusProblems: [{ status: 'WARNING', message: 'model training did not finish', count: 180 }],
+      oneOffProblems: 9,
+    });
+  });
+
+  it('a lasting ERROR comes before a lasting WARNING; other statuses are ignored', () => {
+    const r = runStatus([row('WARNING', 'slow', 50), row('ERROR', 'blocked', 1440), row('INFO', 'fine', 99)]);
+    assert.deepEqual(r.statusProblems.map((p) => p.status), ['ERROR', 'WARNING']);
+    assert.equal(r.oneOffProblems, 0);
+  });
+
+  it('a missing message reads as (no message)', () => {
+    const r = runStatus([{ ...row('ERROR', '', 12), 'davis.anomaly_detector.message': null }]);
+    assert.deepEqual(r.statusProblems, [{ status: 'ERROR', message: '(no message)', count: 12 }]);
   });
 });
 
@@ -76,8 +136,9 @@ describe('health queries', () => {
 
   it('statusQuery is the runbook soak query', () => {
     const q = statusQuery(['obj-1'], '2026-11-24T10:00:00Z');
+    assert.match(q, /^fetch dt\.system\.events, from:"2026-11-24T10:00:00.000Z"/);
     assert.match(q, /event\.kind == "ANOMALY_DETECTOR_STATUS_EVENT"/);
-    assert.match(q, /davis\.anomaly_detector\.status, davis\.anomaly_detector\.message/);
+    assert.match(q, /by:\{dt\.settings\.object_id, davis\.anomaly_detector\.status, davis\.anomaly_detector\.message\}/);
   });
 
   it('both reject an unsafe id', () => {

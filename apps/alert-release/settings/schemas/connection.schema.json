@@ -2,7 +2,7 @@
   "$schema": "https://developer.dynatrace.com/docs-assets/schema_strict_apps.json",
   "dynatrace": "1",
   "schemaId": "connection",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "summaryPattern": "Service user {appUserId} on {environmentUrl}",
   "displayName": "AWS alert release: service user connection",
   "description": "The AWS alert release app publishes reviewed AWS alerts to the new AWS integration. It makes every change with the migration service user's platform token, stored here, so the operators who release alerts need no rights of their own. The migration team sets this up once per environment and keeps exactly one entry. To let an operator use the app, give them read access to this entry (its Permissions). They see the token and signing secret masked and can't change anything here.",
@@ -49,6 +49,20 @@
       "type": "text",
       "nullable": false,
       "default": ""
+    },
+    "fallbackActor": {
+      "displayName": "Run as, for an alert that runs as a person",
+      "description": "Dynatrace lets the app's service user save an alert only when the alert runs as a service user. An alert that runs as a person is switched to this service user when it is published, and its query then reads data with this service user's access. Use a service user that already runs alerts here, by its id or its email (<id>@service.sso.dynatrace.com). Leave it empty to skip such alerts instead.",
+      "type": "text",
+      "nullable": false,
+      "default": "",
+      "constraints": [
+        {
+          "type": "PATTERN",
+          "customMessage": "Use a service user's id (a UUID) or its email, <id>@service.sso.dynatrace.com, or leave it empty.",
+          "pattern": "^$|^\\s*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(@service\\.sso\\.dynatrace\\.com)?\\s*$"
+        }
+      ]
     },
     "ratio": {
       "displayName": "Noisy: times the pre-publish events",

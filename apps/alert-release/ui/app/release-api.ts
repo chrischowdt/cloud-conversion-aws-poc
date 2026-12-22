@@ -53,4 +53,10 @@ export const api = {
   alertHealth: (batch: string, objectId: string) => call<HealthRow | { error: string }>("alert-health", { batch, objectId }),
 };
 
-export { runSequential } from "../../../../tools/src/lib/run-sequential.ts";
+export { runLimited, runSequential } from "../../../../tools/src/lib/run-sequential.ts";
+export {
+  publishRunSummary,
+  TOKEN_REFUSED,
+  withSessionPublishes,
+  type PublishRunSummary,
+} from "../../../../tools/src/lib/release-outcomes.ts";

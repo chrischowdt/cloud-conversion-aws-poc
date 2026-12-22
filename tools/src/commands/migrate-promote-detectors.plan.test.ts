@@ -199,14 +199,20 @@ describe('planOne: an alert already published (I1)', () => {
       { key: 'event.name', value: 'Backlog on {dims:dt.smartscape.aws_sqs_queue}' },
       { key: 'dt.smartscape_source.id', value: '{dt.smartscape.aws_sqs_queue}' },
     ];
-    const same = await plan({ live: detector(APPROVED, handProps) });
+    const withOffset = (v: Record<string, unknown>) => ({ ...v, executionSettings: { queryOffset: 10 } });
+    const same = await plan({ live: withOffset(detector(APPROVED, handProps)) });
     assert.equal(same.item.result, 'recorded');
     assert.equal(same.outcome.recordedFrom, undefined);
     assert.ok(same.ran.length > 0, 'the gates ran: there is no record to trust');
 
-    const fieldsOnly = await plan({ live: detector(APPROVED, [{ key: 'event.name', value: 'Backlog on {dims:dt.entity.custom_device}' }]) });
+    const fieldsOnly = await plan({ live: withOffset(detector(APPROVED, [{ key: 'event.name', value: 'Backlog on {dims:dt.entity.custom_device}' }])) });
     assert.equal(fieldsOnly.item.result, 'ready');
     assert.match(fieldsOnly.item.reasons[0]!, /^event-field-only update/);
+
+    // The same alert with no query offset gets one: new AWS data arrives late.
+    const offsetOnly = await plan({ live: detector(APPROVED, handProps) });
+    assert.equal(offsetOnly.item.result, 'ready');
+    assert.match(offsetOnly.item.reasons[0]!, /^query-offset-only update/);
   });
 });
 
@@ -251,7 +257,7 @@ describe('planOne: the gates, in order (I5)', () => {
     assert.equal(validate.length, 1);
     assert.equal(validate[0]!.validateOnly, true, 'planning never writes');
     assert.equal(validate[0]!.body!.updateToken, 'tok-0');
-    assert.deepEqual(outcome.payload!.value, detector(PUBLISHED, NEW_PROPS));
+    assert.deepEqual(outcome.payload!.value, { ...detector(PUBLISHED, NEW_PROPS), executionSettings: { queryOffset: 10 } });
     assert.equal(outcome.payload!.approvedQuery, APPROVED);
     assert.equal(outcome.payload!.liveQuery, CLASSIC);
   });

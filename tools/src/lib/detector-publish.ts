@@ -881,15 +881,51 @@ export function staticColumns(query: string): Set<string> {
 type AnalyzerInputs = { input?: Array<{ key?: string; value?: string }> };
 
 /**
+ * The query offset (minutes) a published alert on new-integration AWS metrics
+ * gets at least. Its data reaches Davis about 5 minutes later than classic did:
+ * measured on Lower, 2026-12-15, the freshest minute was 7.5-17 minutes behind
+ * (classic 2.3-9.4), and replaying 43 alerts already on the new keys matched
+ * Davis exactly with the newest 5-6 minutes missing. An alert firing on 3 bad
+ * minutes out of 5 can miss only 2, so without an offset none of the 16 alerts
+ * published on 12-04 fired in 11 days, while their data would have (SQS
+ * NumberOfMessagesReceived 158 times in a day). 10 leaves room for the jitter;
+ * 16 owners chose the same for their own alerts. Schema: executionSettings.queryOffset,
+ * "minute offset of sliding evaluation window for metrics with latency", 1-60.
+ */
+export const NEW_DATA_QUERY_OFFSET = 10;
+
+/** Does the query read AWS metrics (any `cloud.aws.` key)? Logs and events queries don't need the offset. */
+export function readsAwsMetrics(query: string): boolean {
+  return query.includes('cloud.aws.');
+}
+
+/** The alert's query offset in minutes; undefined when it has none. */
+export function queryOffsetOf(v: Record<string, unknown> | undefined): number | undefined {
+  const o = (v?.executionSettings as { queryOffset?: unknown } | undefined)?.queryOffset;
+  return typeof o === 'number' && o > 0 ? o : undefined;
+}
+
+/** A copy of `v` with the query offset raised to `minutes` when it is unset or lower; a higher one is kept. */
+export function withQueryOffset(v: Record<string, unknown>, minutes: number): Record<string, unknown> {
+  const out = structuredClone(v);
+  if ((queryOffsetOf(out) ?? 0) >= minutes) return out;
+  const settings = (out.executionSettings ??= {}) as Record<string, unknown>;
+  settings.queryOffset = minutes;
+  return out;
+}
+
+/**
  * The detector value to write: a copy of `live` with the approved query in the
  * input that holds the query (whichever of `query` / `query.expression` the
- * detector uses) and `props` as the event template's properties. Nothing else
- * changes; the threshold, every other input, `enabled`, the title and the actor
- * stay exactly as they are live. Throws when the detector has no query input,
- * since publishing then would silently write nothing. Neither argument is modified.
+ * detector uses) and `props` as the event template's properties. When the query
+ * reads AWS metrics, the query offset is raised to NEW_DATA_QUERY_OFFSET (see
+ * there; a higher one stays). Nothing else changes; the threshold, every other
+ * input, `enabled`, the title and the actor stay exactly as they are live.
+ * Throws when the detector has no query input, since publishing then would
+ * silently write nothing. Neither argument is modified.
  */
 export function buildPublishValue(live: Record<string, unknown>, query: string, props: EventProp[]): Record<string, unknown> {
-  const out = structuredClone(live);
+  const out = readsAwsMetrics(query) ? withQueryOffset(live, NEW_DATA_QUERY_OFFSET) : structuredClone(live);
   const analyzer = out.analyzer as AnalyzerInputs | undefined;
   const target = findQueryInput(Array.isArray(analyzer?.input) ? analyzer.input : []);
   if (!target) {
@@ -899,6 +935,14 @@ export function buildPublishValue(live: Record<string, unknown>, query: string, 
   const template = (out.eventTemplate ??= {}) as { properties?: EventProp[] };
   template.properties = structuredClone(props);
   return out;
+}
+
+/**
+ * Does `live` already have everything a publish of `planned` writes: the query,
+ * the event fields and the query offset? For "recorded, not written again".
+ */
+export function hasPublishedValue(live: Record<string, unknown>, planned: Record<string, unknown>): boolean {
+  return publishedPartsEqual(live, planned) && queryOffsetOf(live) === queryOffsetOf(planned);
 }
 
 /** Key order must not matter: the Settings API may hand a value back with its keys in any order. */
@@ -1016,8 +1060,11 @@ export function rollbackDecision(live: Record<string, unknown>, published: Recor
  * template's properties (removed when the snapshot had none). Everything else
  * stays as it is live, so a change an owner made since the publish (a threshold,
  * `enabled`, another input) survives the rollback, and a snapshot older than the
- * publish cannot revert a field the publish never touched. Throws when either
- * value has no query input, since restoring the event fields alone would leave a
+ * publish cannot revert a field the publish never touched. The query offset a
+ * publish raised for AWS metrics (NEW_DATA_QUERY_OFFSET) goes back to the
+ * snapshot's when the live alert still has exactly the offset a publish would
+ * have given it; an offset its owner set since stays. Throws when either value
+ * has no query input, since restoring the event fields alone would leave a
  * half-rolled-back alert. Neither argument is modified.
  */
 export function restoreValue(live: Record<string, unknown>, snapshot: Record<string, unknown>): Record<string, unknown> {
@@ -1032,6 +1079,8 @@ export function restoreValue(live: Record<string, unknown>, snapshot: Record<str
   if (!source || typeof source.value !== 'string') {
     throw new Error('The snapshot has no query input (analyzer.input key "query" or "query.expression"), so there is no query to restore.');
   }
+  // The query being rolled back decides whether a publish raised the offset.
+  const publishedQuery = typeof target.value === 'string' ? target.value : '';
   target.value = source.value;
 
   const snapTemplate = snapshot.eventTemplate as { properties?: unknown } | undefined;
@@ -1040,6 +1089,15 @@ export function restoreValue(live: Record<string, unknown>, snapshot: Record<str
     template.properties = structuredClone(snapTemplate.properties);
   } else if (out.eventTemplate && typeof out.eventTemplate === 'object') {
     delete (out.eventTemplate as { properties?: unknown }).properties;
+  }
+
+  const snapOffset = queryOffsetOf(snapshot);
+  const liveOffset = queryOffsetOf(out);
+  const raisedTo = Math.max(snapOffset ?? 0, NEW_DATA_QUERY_OFFSET);
+  if (readsAwsMetrics(publishedQuery) && liveOffset === raisedTo && liveOffset !== snapOffset) {
+    const settings = (out.executionSettings ??= {}) as Record<string, unknown>;
+    if (snapOffset === undefined) delete settings.queryOffset;
+    else settings.queryOffset = snapOffset;
   }
   return out;
 }
