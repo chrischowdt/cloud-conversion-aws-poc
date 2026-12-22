@@ -619,17 +619,20 @@ export function mapEventFields(
     for (const m of text.matchAll(PLACEHOLDER_RE)) {
       const whole = m[0];
       const form = m[1] ?? '';
-      const name = m[2]!;
+      // Owners type `{{ dt.entity.custom_device.name}}`: the name is read
+      // without the spaces around it, and a kept placeholder is written without them.
+      const name = m[2]!.trim();
+      const kept = name === m[2] ? whole : `{${form}${name}}`;
       out += text.slice(last, m.index!);
       last = m.index! + whole.length;
 
       if (!form && BUILTIN_PLACEHOLDERS.has(name)) {
-        out += whole;
+        out += kept;
       } else if (ctx.columns.has(name)) {
-        out += /\s/.test(name) ? placeholderFor(form, name) : whole;
+        out += /\s/.test(name) ? placeholderFor(form, name) : kept;
       } else if (entityName && name === entityName) {
         // Already the name column of the entity; the query still has to emit it.
-        out += whole;
+        out += kept;
         nameColumn = entityName;
       } else if (CLASSIC_ENTITY_NAME_RE.test(name) || CLASSIC_ENTITY_ID_RE.test(name)) {
         const isName = CLASSIC_ENTITY_NAME_RE.test(name);

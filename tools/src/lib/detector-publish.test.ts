@@ -570,6 +570,17 @@ describe('mapEventFields: placeholders', () => {
     assert.equal(r.nameColumn, undefined);
   });
 
+  it('reads a placeholder with spaces inside its braces, and writes it without them', () => {
+    // Lower batch-05 ElastiCache NetworkBandwidthInAllowanceExceeded: "cluster {{ dt.entity.custom_device.name}}".
+    const r = map(
+      [{ key: 'event.description', value: 'cluster {{ dt.entity.custom_device.name}} node {{CacheNodeId}} over { threshold }; {dims: ServiceName }' }],
+      { entityColumn: SQS, columns: [SQS, 'CacheNodeId', 'ServiceName'] },
+    );
+    assert.equal(valueOf(r.props, 'event.description'), `cluster {{${SQS}.name}} node {{CacheNodeId}} over {threshold}; {dims:ServiceName}`);
+    assert.equal(r.nameColumn, `${SQS}.name`);
+    assert.deepEqual(r.unresolved, []);
+  });
+
   it('keeps built-ins and emitted columns, bare or dims', () => {
     const text = '{threshold} {severity} {dims:ServiceName} {ServiceName}';
     const r = map([{ key: 'event.description', value: text }], { columns: ['ServiceName'] });
