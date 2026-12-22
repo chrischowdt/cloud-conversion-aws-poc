@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { REPO_ROOT, SKILL_DAC_AWS_METRICS, SKILL_MANUAL_AWS_METRICS, SKILL_PER_KEY_AWS_METRICS } from '../lib/paths.ts';
 import { liveMetricsPathIfPresent } from '../lib/live-metrics.ts';
 import { enrichedTagsPathIfPresent } from '../lib/enriched-tags.ts';
+import { entityArnsPathIfPresent } from '../lib/entity-arns.ts';
 import { entityCandidatesPathIfPresent } from '../lib/entity-candidates.ts';
 import { mzTagsPathIfPresent } from '../lib/mz-tags.ts';
 import { loadRecipeIndex } from '../lib/recipe-lookup.ts';
@@ -41,6 +42,8 @@ export interface MigrateStageArgs {
   apply?: boolean;
   /** Update already-staged copies in place (re-rewrite from original) instead of creating new ones. */
   restage?: boolean;
+  /** With --restage: also refresh copies already pulled for review. OVERWRITES reviewer edits. */
+  includeInReview?: boolean;
   /** Share each new copy read-write with this group id (direct-share). If unset, falls back to an environment-wide share. */
   shareGroupId?: string;
   mappingPath?: string;
@@ -65,21 +68,33 @@ export async function runMigrateStage(args: MigrateStageArgs): Promise<void> {
   // copies already published (status=staged, with a review_copy_id) in place —
   // e.g. to re-apply an improved rewrite to review dashboards already out there.
   const wantStatus = args.restage ? 'staged' : 'candidate';
+  // `--restage` normally only refreshes copies nobody has opened yet (status
+  // staged). A copy at `in-review` has been pulled, and refreshing it OVERWRITES
+  // whatever the reviewer did — so extending to those is an explicit opt-in.
+  // It is the right tool when the staged copy was wrong in the first place (the
+  // notebooks went out completely unconverted), but it must never happen by
+  // accident.
+  const restageStatuses = args.restage
+    ? args.includeInReview
+      ? ['staged', 'in-review']
+      : ['staged']
+    : ['candidate'];
   // A reviewer who marked an asset `Descope` has decided it should not be
   // migrated at all. Status alone doesn't carry that: an asset can sit at
   // status=candidate (the tool's view: convertible) while the human has already
   // ruled it out, so without this check we would publish a review copy of
   // something nobody wants and put it back in front of the team.
+  const inScope = (r: Record<string, unknown>) => restageStatuses.includes(String(r['status'] ?? ''));
   const descoped = [...rows.entries()].filter(
     ([id, r]) =>
       canonicalDecision(r['decision'] as string | undefined) === 'Descope' &&
       r['lane'] === 'review' &&
-      r['status'] === wantStatus &&
+      inScope(r) &&
       (!idFilter || idFilter.has(id))
   );
 
   let candidates = [...rows.entries()]
-    .filter(([id, r]) => r['lane'] === 'review' && r['status'] === wantStatus && (!idFilter || idFilter.has(id))
+    .filter(([id, r]) => r['lane'] === 'review' && inScope(r) && (!idFilter || idFilter.has(id))
       && canonicalDecision(r['decision'] as string | undefined) !== 'Descope'
       && (!args.assetType || (r['asset_type'] ?? 'dashboard') === args.assetType))
     .map(([id, r]) => ({
@@ -114,6 +129,7 @@ export async function runMigrateStage(args: MigrateStageArgs): Promise<void> {
     perKeyPath: SKILL_PER_KEY_AWS_METRICS,
     liveMetricsPath,
     enrichedTagsPath: enrichedTagsPathIfPresent(base),
+    entityArnsPath: entityArnsPathIfPresent(base),
     entityCandidatesPath: entityCandidatesPathIfPresent(base),
     mzTagsPath: mzTagsPathIfPresent(base),
     minOverrideSeries: args.minOverrideSeries,
