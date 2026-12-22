@@ -36,6 +36,29 @@ export function withSessionPublishes(
   return shown.every((r, i) => r === rows[i]) ? rows : shown;
 }
 
+export interface CheckVerdict {
+  /** Shown as a coloured chip, so a pass or a fail reads at a glance. */
+  label: string;
+  color: 'success' | 'warning' | 'critical' | 'neutral';
+  /** The lines under it: what the check found. */
+  detail: string[];
+}
+
+/**
+ * A check's answer as a verdict and its details. A gate that stops the alert
+ * is "Does not pass"; a check that ran out of time is "Not checked" (amber),
+ * since the alert itself may be fine; a refused token is "Stopped".
+ */
+export function checkVerdict(r: Outcome<CheckResult> | undefined): CheckVerdict | undefined {
+  if (!r) return undefined;
+  if ('error' in r) return { label: 'Check failed', color: 'critical', detail: [r.error] };
+  if (r.result === 'ready') return { label: 'Passes', color: 'success', detail: [...(r.series !== undefined ? [`${r.series} series`] : []), ...r.reasons] };
+  if (r.result === 'recorded') return { label: 'Already published', color: 'neutral', detail: [] };
+  if (r.gate === 'took too long') return { label: 'Not checked', color: 'warning', detail: r.reasons };
+  const detail = [`${r.gate}: ${r.reasons[0] ?? ''}`, ...r.reasons.slice(1)];
+  return { label: r.stop ? 'Stopped' : 'Does not pass', color: 'critical', detail };
+}
+
 export interface PublishRunSummary {
   variant: 'success' | 'warning' | 'critical';
   title: string;

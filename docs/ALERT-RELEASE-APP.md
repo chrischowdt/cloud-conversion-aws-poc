@@ -14,11 +14,13 @@ Nothing to install.
 1. Open the app. The first page lists every batch with its progress, from **Waiting for approval** through **Ready to release** and **In progress** to **Released**. It also shows how many alerts are published, approved but not yet out, rolled back and not approved, and the last thing someone did on the batch. Type your name or team under **Owner** and press Enter, so others can see who is looking after a batch.
 2. Open a batch. Each row is one alert: its name with links to its review card and to the alert itself, its **state** with the reason under it when it can't go out, and the **reviewer notes** from the migration workbook.
 3. Tick the alerts marked **Ready** that you want to release (often all of them).
-4. Select **Check selected**. The app runs every check on each alert, four alerts at a time, and fills the **Check and publish** column:
-   - **Passes**: it can be published. If it says **runs as the service user … from now on**, the alert ran as a person. Dynatrace won't let the app save an alert that runs as a person, so publishing switches it to the migration team's service user. That's expected.
+4. Select **Check selected**. The app runs every check on each alert, four alerts at a time, and fills the **Check and publish** column with a coloured verdict and what the check found under it:
+   - **Passes** (green): it can be published. If it says **runs as the service user … from now on**, the alert ran as a person. Dynatrace won't let the app save an alert that runs as a person, so publishing switches it to the migration team's service user. That's expected.
    - **waits 10 minutes for late data** is expected too. Data from the new AWS integration reaches Dynatrace about 5 minutes later than classic data did, so publishing makes the alert look at data 10 minutes old (its query offset). Without it, an alert that fires on a few bad minutes never sees them. A rollback takes it away again.
-   - **Already published**: nothing to do.
-   - Anything else says why it was held back. Leave those for the migration team.
+   - **Already published** (grey): nothing to do.
+   - **Does not pass** (red): the line under it says why it was held back. Leave those for the migration team.
+   - **Not checked** (amber): the check ran out of time. Check it again.
+   - **Check failed** or **Stopped** (red): the app couldn't check it. Tell the migration team.
 5. Select **Publish N selected** and confirm. It publishes only the alerts that are ticked and passed their check. When some ticked alerts haven't passed, the button says **Publish N of M selected**. The result shows in bold under the check, and a banner says when the run is finished and how many were published. Each published alert shows as **Published** straight away. The Batches list and the Health page take a few minutes to catch up, because they read the logs, and Grail returns new log entries only after a short delay.
 6. Select **Watch on Health**, next to Publish, and come back to it later (see [After releasing](#after-releasing-the-health-page)).
 

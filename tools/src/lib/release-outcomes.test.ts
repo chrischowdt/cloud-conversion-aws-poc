@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { AlertRow, CheckResult, PublishResult } from './alert-release.ts';
-import { publishRunSummary, withSessionPublishes } from './release-outcomes.ts';
+import { checkVerdict, publishRunSummary, withSessionPublishes } from './release-outcomes.ts';
 
 const row = (objectId: string, state: AlertRow['state'], reason?: string): AlertRow => ({
   objectId,
@@ -79,5 +79,46 @@ describe('publishRunSummary', () => {
     assert.equal(s.title, 'Publishing stopped');
     assert.match(s.text, /^1 published, 1 failed, 2 not sent \(18:16 UTC\)\./);
     assert.match(s.text, /token was refused/);
+  });
+});
+
+describe('checkVerdict', () => {
+  const passed = (series: number | undefined, reasons: string[]): CheckResult =>
+    ({ result: 'ready', reasons, ...(series !== undefined ? { series } : {}) }) as unknown as CheckResult;
+
+  it('nothing to show before a check', () => {
+    assert.equal(checkVerdict(undefined), undefined);
+  });
+
+  it('passes: green, the series count first, then the notes', () => {
+    assert.deepEqual(checkVerdict(passed(0, ['waits 10 minutes for late data'])), {
+      label: 'Passes',
+      color: 'success',
+      detail: ['0 series', 'waits 10 minutes for late data'],
+    });
+    assert.deepEqual(checkVerdict(passed(undefined, []))?.detail, []);
+  });
+
+  it('a gate stopped it: red, the gate and its reason first', () => {
+    const r: CheckResult = { result: 'skipped', gate: 'over the series cap', reasons: ['12,000 series in 2 hours', 'more'] };
+    assert.deepEqual(checkVerdict(r), { label: 'Does not pass', color: 'critical', detail: ['over the series cap: 12,000 series in 2 hours', 'more'] });
+  });
+
+  it('timed out: amber, not checked rather than failed', () => {
+    const r: CheckResult = { result: 'skipped', gate: 'took too long', reasons: ['the check took longer than the app allows; try again'] };
+    assert.deepEqual(checkVerdict(r), { label: 'Not checked', color: 'warning', detail: ['the check took longer than the app allows; try again'] });
+  });
+
+  it('the token was refused: red, stopped', () => {
+    const r: CheckResult = { result: 'skipped', gate: 'not allowed', reasons: ['HTTP 403'], stop: true };
+    assert.deepEqual(checkVerdict(r), { label: 'Stopped', color: 'critical', detail: ['not allowed: HTTP 403'] });
+  });
+
+  it('the function failed: red, with its error', () => {
+    assert.deepEqual(checkVerdict({ error: 'network down' }), { label: 'Check failed', color: 'critical', detail: ['network down'] });
+  });
+
+  it('already published: neutral, nothing to do', () => {
+    assert.deepEqual(checkVerdict(recordedCheck), { label: 'Already published', color: 'neutral', detail: [] });
   });
 });

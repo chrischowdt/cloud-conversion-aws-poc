@@ -11,6 +11,7 @@ import { ExternalLink, Heading, Paragraph, Strong, Text } from "@dynatrace/strat
 import { Loading } from "../components/Loading";
 import {
   api,
+  checkVerdict,
   publishRunSummary,
   runLimited,
   runSequential,
@@ -48,13 +49,24 @@ const STATE_LABEL: Record<AlertState, { text: string; color: "neutral" | "primar
   missing: { text: "Alert gone", color: "critical" },
 };
 
-/** The check's outcome, then every reason it gave, one per line. */
-function checkLines(r: Outcome<CheckResult> | undefined): string[] {
-  if (!r) return [];
-  if ("error" in r) return [`Error: ${r.error}`];
-  if (r.result === "ready") return [`Passes${r.series !== undefined ? ` (${r.series} series)` : ""}`, ...r.reasons];
-  if (r.result === "recorded") return ["Already published"];
-  return [`${r.gate}: ${r.reasons[0] ?? ""}`, ...r.reasons.slice(1)];
+/** The check's verdict as a coloured chip, then every line it gave. */
+function CheckOutcome({ r }: { r: Outcome<CheckResult> | undefined }): React.ReactElement | null {
+  const v = checkVerdict(r);
+  if (!v) return null;
+  return (
+    <Flex flexDirection="column" gap={4} alignItems="flex-start">
+      <Chip color={v.color}>{v.label}</Chip>
+      {v.detail.map((line, i) => (
+        <Text key={i}>{line}</Text>
+      ))}
+    </Flex>
+  );
+}
+
+/** The check as text, for the table's search and download. */
+function checkText(r: Outcome<CheckResult> | undefined): string {
+  const v = checkVerdict(r);
+  return v ? [v.label, ...v.detail].join(" · ") : "";
 }
 
 /** Long reasons wrap instead of being cut off. */
@@ -227,13 +239,12 @@ export const Batch = () => {
       {
         id: "result",
         header: "Check and publish",
-        accessor: (row) => [...checkLines(checks[row.objectId]), publishText(publishes[row.objectId])].filter(Boolean).join(" · "),
+        accessor: (row) => [checkText(checks[row.objectId]), publishText(publishes[row.objectId])].filter(Boolean).join(" · "),
         cell: ({ rowData }) => {
           const published = publishText(publishes[rowData.objectId]);
           return (
             <Flex flexDirection="column" gap={4}>
-              {inRun("check", rowData.objectId, "Checking…") ??
-                checkLines(checks[rowData.objectId]).map((line, i) => <Text key={i}>{line}</Text>)}
+              {inRun("check", rowData.objectId, "Checking…") ?? <CheckOutcome r={checks[rowData.objectId]} />}
               {inRun("publish", rowData.objectId, "Publishing…") ??
                 (published && (
                   <Text>

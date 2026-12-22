@@ -55,6 +55,7 @@ export const api = {
 
 export { runLimited, runSequential } from "../../../../tools/src/lib/run-sequential.ts";
 export {
+  checkVerdict,
   publishRunSummary,
   TOKEN_REFUSED,
   withSessionPublishes,
